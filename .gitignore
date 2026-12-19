@@ -1,0 +1,10 @@
+node_modules/
+*.log
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+client.json
+control.token
+antigravity-oauth-token

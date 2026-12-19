@@ -1,0 +1,11 @@
+[Unit]
+Description=Check every 5 minutes for antigravity sessions stuck after a proxy outage
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=agy-session-reviver.service
+
+[Install]
+WantedBy=timers.target

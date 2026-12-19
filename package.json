@@ -1,0 +1,47 @@
+{
+  "name": "@byted/agy-rotate",
+  "version": "0.4.8",
+  "description": "Antigravity CLI (agy) 多账号池：受控负载均衡与强会话粘性、独立代理与 5 级冷却、认证保鲜防 401、Swarm 蜂群看板与 Git 自动更新",
+  "license": "UNLICENSED",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://code.byted.org/toutiao/agy-rotate.git"
+  },
+  "publishConfig": {
+    "registry": "https://bnpm.byted.org"
+  },
+  "bin": {
+    "agy-rotate": "cli.js",
+    "agy-rotate-acp": "agy-acp"
+  },
+  "files": [
+    "acp-proxy.js",
+    "agy-acp",
+    "capacity.js",
+    "ccpa-proxy.js",
+    "cli.js",
+    "core.js",
+    "google.js",
+    "keyring-recovery.js",
+    "model-pool.js",
+    "paseo.js",
+    "proxy-transport.js",
+    "public/",
+    "README.md",
+    "server.js",
+    "service.js",
+    "shadow.js",
+    "stats.js",
+    "store.js",
+    "swarm.js",
+    "updater.js"
+  ],
+  "engines": {
+    "node": ">=22.21"
+  },
+  "scripts": {
+    "check": "node --check cli.js && node --check server.js && node --check acp-proxy.js && node --check ccpa-proxy.js && node --check proxy-transport.js && node --check updater.js && node --check swarm.js && node --check public/app.js",
+    "test": "node --test"
+  }
+}

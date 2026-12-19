@@ -1,0 +1,13 @@
+[Unit]
+Description=Recover the SG proxy when it stops forwarding traffic (checks every minute)
+
+[Timer]
+# 开机后先跑一次，之后每分钟一次；探活是单个 204 HEAD，代价很小。
+OnBootSec=90s
+OnUnitActiveSec=1min
+AccuracySec=10s
+# oneshot 正在恢复时不要叠加，下次 tick 自然接上。
+Unit=antigravity-sg-watch.service
+
+[Install]
+WantedBy=timers.target
