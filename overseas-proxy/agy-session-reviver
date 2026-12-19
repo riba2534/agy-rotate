@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# agy 会话复活：代理恢复后，把「因网络断连而卡死」的 antigravity 会话 reload 并续跑。
+#
+# 为什么需要它：2026-11-23 实测，SG 隧道断开时 agy 会一直重试（日志刷 context deadline /
+# Bad Gateway），隧道路径恢复后 agy **不会自己重连成功**，进程继续用失效连接干等，
+# Paseo 一直显示 running 但 tokens 不涨。必须重启该会话的 agy 进程。
+#
+# 触发方式：systemd --user 的 agy-session-reviver.timer，每 5 分钟一次。
+# 只在「隧道已恢复可用」且「会话确实卡住」时才动；任何不确定都跳过，宁可不动。
+set -uo pipefail
+
+# systemd --user 的 PATH 里没有 node 目录，之前每次 reload 都报 paseo: No such file（2026-11-23）。
+export PATH="$HOME/.local/node/bin:$HOME/.local/bin:$PATH"
+
+readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agy-session-reviver"
+readonly LOG="$STATE_DIR/reviver.log"
+readonly AGY_STATE="$HOME/.local/state/agy-rotate/state.json"
+readonly PROXY_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/antigravity-sg/proxy.env"
+readonly AGY_BIN="$HOME/.local/bin/agy"
+# 卡住判定：进程有 turn 在跑，但超过这么久没有任何进展（state 里 live.updatedAt 不动）。
+readonly STUCK_SEC=900
+# 单次运行最多复活几个会话，避免一口气打断一片。
+readonly MAX_REVIVE=2
+
+mkdir -p "$STATE_DIR"
+log() { printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG"; }
+
+# 前置条件：隧道真的能用（同看护的深层判据），否则复活了也白搭。
+tunnel_ok() {
+  (
+    cd /tmp || exit 1   # 不加载项目 AGENTS.md
+    set -a
+    # shellcheck disable=SC1090
+    source "$PROXY_ENV" || exit 1
+    set +a
+    local sg=$HTTPS_PROXY out
+    out=$(env -u http_proxy -u https_proxy -u all_proxy -u no_proxy -u NO_PROXY \
+      HTTP_PROXY="$sg" HTTPS_PROXY="$sg" ALL_PROXY="$sg" \
+      timeout 120 "$AGY_BIN" --model "${ANTIGRAVITY_SG_DEEP_MODEL:-gemini-3.8-flash-low}" --effort low \
+        --disable-slash-commands -p 'reply exactly: OK' --print-timeout 90s 2>&1) || true
+    printf '%s' "$out" | grep -qx 'OK'
+  )
+}
+
+if ! tunnel_ok; then
+  exit 0   # 隧道不可用时不碰会话，交给 antigravity-sg-watch 去修隧道
+fi
+
+now=$(date +%s)
+revived=0
+
+# 挑出卡住的会话：busy 且 live.updatedAt 超过 STUCK_SEC 没动。
+while IFS=$'\t' read -r key busy updated; do
+  [ -n "$key" ] || continue
+  [ "$busy" = "true" ] || continue
+  [ -n "$updated" ] && [ "$updated" != "null" ] || continue
+  upd=$(date -d "$updated" +%s 2>/dev/null) || continue
+  idle_sec=$(( now - upd ))
+  [ "$idle_sec" -ge "$STUCK_SEC" ] || continue
+  # 只处理 paseo 会话（有 8 位短 id 才能在 paseo 里 reload）
+  short=${key%%-*}
+  [ ${#short} -eq 8 ] || continue
+  [ "$revived" -lt "$MAX_REVIVE" ] || break
+
+  log "session $short busy but no progress for ${idle_sec}s — reloading"
+  if timeout 180 paseo agent reload "$short" >>"$LOG" 2>&1; then
+    # reload 只是重启进程；是否续跑交给 paseo 自己的会话状态，这里不擅自发消息。
+    log "reloaded $short"
+    revived=$(( revived + 1 ))
+  else
+    log "reload $short FAILED"
+  fi
+done < <(jq -r '.agents | to_entries[]
+  | select(.value.live != null)
+  | [.key, (.value.busy|tostring), (.value.live.updatedAt // "")] | @tsv' \
+  "$AGY_STATE" 2>/dev/null)
+
+[ "$revived" -gt 0 ] && log "revived $revived session(s)"
+exit 0

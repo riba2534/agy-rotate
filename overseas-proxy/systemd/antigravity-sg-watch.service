@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch the SG proxy and recover it when it stops forwarding traffic
+Documentation=file://%h/.local/state/antigravity-sg-watch/watch.log
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/antigravity-sg-watch
+# 恢复最坏情况要重启容器 + 重连（脚本内部 25s 等待 + 面板登录），留足余量。
+TimeoutStartSec=330
+Nice=10

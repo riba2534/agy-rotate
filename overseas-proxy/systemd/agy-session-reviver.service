@@ -1,0 +1,10 @@
+[Unit]
+Description=Reload antigravity sessions stuck after a proxy outage
+Documentation=file://%h/.local/state/agy-session-reviver/reviver.log
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agy-session-reviver
+# 内含一次真实 agy 冒烟（最长 120s）+ 最多 2 次 reload（各 180s）。
+TimeoutStartSec=600
+Nice=10
