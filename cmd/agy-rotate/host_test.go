@@ -1,9 +1,20 @@
 package main
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/riba2534/agy-rotate/internal/certs"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
@@ -31,5 +42,34 @@ func TestPathWithout(t *testing.T) {
 	got := pathWithout("/a:/home/u/.local/bin:/b:/home/u/.local/bin/", "/home/u/.local/bin")
 	if got != "/a:/b" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestFetchValidatedCAPEMRejectsForeignCA(t *testing.T) {
+	ca, err := certs.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: certs.CommonName},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign}
+	der, _ := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	foreign := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+
+	for _, c := range []struct {
+		name    string
+		body    []byte
+		wantErr bool
+	}{{"本工具生成的 CA", ca.CertPEM(), false}, {"无名称约束的同名 CA", foreign, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(c.body) }))
+			defer srv.Close()
+			t.Setenv("AGY_ROTATE_SERVER", srv.URL)
+			_, err := fetchValidatedCAPEM(context.Background())
+			if (err != nil) != c.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, c.wantErr)
+			}
+		})
 	}
 }
