@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agy-rotate 账号池</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <h1>agy-rotate</h1>
+    <span id="conn" class="conn"><span class="dot"></span><span id="conn-text">连接中…</span></span>
+    <span id="updated" class="muted small"></span>
+  </div>
+  <div class="top-actions">
+    <button type="button" id="btn-refresh-all">全部刷新</button>
+    <button type="button" id="btn-add" class="primary">添加账号</button>
+  </div>
+</header>
+
+<main>
+  <section class="summary">
+    <div class="stat">
+      <div class="label">Gemini 组当前账号</div>
+      <div class="value" id="cur-gemini">—</div>
+      <div class="sub" id="cur-gemini-sub"></div>
+    </div>
+    <div class="stat">
+      <div class="label">Claude/GPT 组当前账号</div>
+      <div class="value" id="cur-3p">—</div>
+      <div class="sub" id="cur-3p-sub"></div>
+    </div>
+    <div class="stat">
+      <div class="label">可用账号</div>
+      <div class="value"><span id="usable">—</span></div>
+      <div class="sub" id="usable-sub"></div>
+    </div>
+    <div class="stat">
+      <div class="label"><label for="threshold">换号阈值</label></div>
+      <form id="threshold-form" class="value threshold">
+        <input id="threshold" type="number" min="0" max="90" step="1" required>
+        <span>%</span>
+        <button type="submit">保存</button>
+      </form>
+      <div class="sub">当前号某组剩余低于阈值时自动换号</div>
+    </div>
+  </section>
+
+  <div id="alert" class="alert" role="alert" hidden></div>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>账号</h2>
+      <span id="acc-count" class="muted small"></span>
+    </div>
+    <table class="accounts">
+      <thead>
+        <tr>
+          <th>账号</th>
+          <th>状态</th>
+          <th>Gemini 组</th>
+          <th>Claude/GPT 组</th>
+          <th>24 小时请求</th>
+          <th>上次检查</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="accounts"></tbody>
+      <tbody id="unusable-head" class="group-head" hidden>
+        <tr>
+          <td colspan="7">
+            <button type="button" id="unusable-toggle" class="group-toggle" aria-expanded="false" aria-controls="unusable">
+              <span class="chev" aria-hidden="true">▸</span>
+              <span id="unusable-title">不可用账号</span>
+              <span id="unusable-summary" class="muted small"></span>
+            </button>
+          </td>
+        </tr>
+      </tbody>
+      <tbody id="unusable" class="unusable" hidden></tbody>
+    </table>
+    <p id="empty" class="empty muted" hidden>还没有账号，点右上角“添加账号”。</p>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>最近事件</h2></div>
+    <ol id="events" class="events"></ol>
+  </section>
+
+  <details class="panel guide">
+    <summary>接入说明</summary>
+    <div class="guide-body">
+      <h3>终端模式</h3>
+      <p>执行一次下面的命令信任本地 CA，之后直接运行 <code>agy</code>，请求会自动经过代理 <code>http://{{or .ProxyAddr "<代理地址>"}}</code> 并按额度换号。</p>
+      <pre><code>agy-rotate ca trust</code></pre>
+      <h3>ACP 模式</h3>
+      <p>不需要信任 CA，启动时指定端点：</p>
+      <pre><code>agy acp --cloud_code_endpoint http://{{or .ProxyAddr "<代理地址>"}}</code></pre>
+      <h3>CA 证书</h3>
+      <p><a href="/ca.pem" download>下载 ca.pem</a>。这张 CA 带名称约束，只能给 Cloud Code 的两个域名签发证书。</p>
+    </div>
+  </details>
+</main>
+
+<dialog id="add-dialog" aria-labelledby="add-title">
+  <form id="add-form">
+    <h3 id="add-title">添加账号</h3>
+    <p class="muted small">会在新标签页打开 Google 授权页面，登录要加入账号池的账号并同意授权。</p>
+    <label>邮箱提示（可选）<input id="add-hint" type="email" autocomplete="off" placeholder="name@gmail.com"></label>
+    <label>备注（可选）<input id="add-note" maxlength="100" autocomplete="off" placeholder="例如 P20 印度"></label>
+    <div id="add-result" class="add-result" hidden></div>
+    <div class="dialog-actions">
+      <button type="button" id="add-close">关闭</button>
+      <button type="submit" id="add-submit" class="primary">打开授权页面</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

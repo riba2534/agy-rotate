@@ -1,0 +1,111 @@
+package deploy
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestComposeRendersPortsOnLoopback(t *testing.T) {
+	out, err := Compose(ComposeParams{Image: "agy-rotate:local", WebPort: 18120, ProxyPort: 18121, TZ: "Asia/Singapore"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"127.0.0.1:18120:18120"`, `"127.0.0.1:18121:18121"`, "AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:18120", "image: agy-rotate:local", "./data:/data"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("compose 缺少 %q", want)
+		}
+	}
+}
+
+// runShim 用假的原版 agy（打印参数和 HTTPS_PROXY）执行包装脚本。
+func runShim(t *testing.T, proxyAddr, mode string, env []string, args ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "real agy")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho \"proxy=$HTTPS_PROXY args=$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script, err := Shim(ShimParams{RealAgy: fake, ProxyAddr: proxyAddr, TerminalMode: mode})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(script, ShimMarker) {
+		t.Fatal("脚本缺少标记")
+	}
+	shim := filepath.Join(dir, "agy")
+	if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(shim, args...)
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HTTPS_PROXY="}, env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("shim 执行失败: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestShim(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("需要 curl")
+	}
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer healthy.Close()
+	up := strings.TrimPrefix(healthy.URL, "http://")
+
+	// 找一个没人监听的端口模拟服务不在线
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	down := ln.Addr().String()
+	ln.Close()
+
+	cases := []struct {
+		name, addr, mode string
+		env              []string
+		args             []string
+		want             string
+	}{
+		{"终端模式走代理", up, "proxy", nil, []string{"-p", "hi"}, "proxy=http://" + up + " args=-p hi"},
+		{"CA 未信任时终端直连", up, "direct", nil, []string{"-p", "hi"}, "proxy= args=-p hi"},
+		{"ACP 加 endpoint", up, "direct", nil, []string{"acp", "--x"}, "proxy= args=acp --cloud_code_endpoint http://" + up + " --x"},
+		{"ACP 已指定 endpoint 不重复加", up, "proxy", nil, []string{"acp", "--cloud_code_endpoint", "http://other"}, "proxy= args=acp --cloud_code_endpoint http://other"},
+		{"服务不在线直连", down, "proxy", nil, []string{"acp"}, "proxy= args=acp"},
+		{"BYPASS 直连", up, "proxy", []string{"AGY_ROTATE_BYPASS=1"}, []string{"-p", "hi"}, "proxy= args=-p hi"},
+		{"环境代理不影响健康检查", up, "proxy", []string{"http_proxy=http://" + down, "HTTP_PROXY=http://" + down, "ALL_PROXY=http://" + down}, []string{"-p", "hi"}, "proxy=http://" + up + " args=-p hi"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := runShim(t, c.addr, c.mode, c.env, c.args...); got != c.want {
+				t.Fatalf("got %q\nwant %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestShimQuotesPathsAndParsesBack(t *testing.T) {
+	want := ShimParams{RealAgy: "/tmp/it's/a'g'y", ProxyAddr: "127.0.0.1:1", TerminalMode: "proxy"}
+	out, err := Shim(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `REAL_AGY='/tmp/it'\''s/a'\''g'\''y'`) {
+		t.Fatalf("路径没有正确转义:\n%s", out)
+	}
+	if got, ok := ParseShim([]byte(out)); !ok || got != want {
+		t.Fatalf("ParseShim = %+v, %v; want %+v", got, ok, want)
+	}
+	if _, ok := ParseShim([]byte("#!/bin/sh\nREAL_AGY=/x\n")); ok {
+		t.Fatal("没有标记的脚本不应识别为本工具生成")
+	}
+}

@@ -1,0 +1,26 @@
+# 由 agy-rotate setup 生成。看板 http://127.0.0.1:{{.WebPort}}，代理 127.0.0.1:{{.ProxyPort}}。
+# .env 里是 client secret 和运行用户，data/ 里是账号库（含 refresh_token）和本地 CA 私钥。
+name: agy-rotate
+services:
+  agy-rotate:
+    image: {{.Image}}
+    restart: unless-stopped
+    user: "${AGY_ROTATE_UID:-1000}:${AGY_ROTATE_GID:-1000}"
+    env_file: .env
+    environment:
+      AGY_ROTATE_DATA: /data
+      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:{{.WebPort}}
+      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:{{.ProxyPort}}
+      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:{{.WebPort}}
+      AGY_ROTATE_PROXY_ADDR: 127.0.0.1:{{.ProxyPort}}
+      TZ: {{.TZ}}
+    ports:
+      - "127.0.0.1:{{.WebPort}}:{{.WebPort}}"
+      - "127.0.0.1:{{.ProxyPort}}:{{.ProxyPort}}"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "agy-rotate", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
