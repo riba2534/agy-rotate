@@ -49,6 +49,8 @@ const usage = `agy-rotate：agy 多账号池（自动换号 + Web 看板）
   ca trust|untrust      把本地 CA 加入/移出系统信任（macOS，会弹出系统密码框）
   shim install|uninstall  安装/卸载 ~/.local/bin/agy 包装脚本
   doctor                检查服务、代理、CA 信任和包装脚本
+  client install|uninstall|status  安装、卸载或检查远程网关客户端
+  agent                 运行远程网关本地 agent
   version               打印版本
 
 服务地址默认 http://127.0.0.1:18120（看板）和 127.0.0.1:18121（代理），
@@ -84,6 +86,10 @@ func main() {
 		err = cmdShim(ctx, args)
 	case "doctor":
 		err = cmdDoctor(ctx, args)
+	case "client":
+		err = cmdClient(ctx, args)
+	case "agent":
+		err = cmdAgent(ctx, args)
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "help", "--help", "-h":
