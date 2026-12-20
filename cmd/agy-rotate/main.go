@@ -198,7 +198,11 @@ func cmdServe(ctx context.Context, args []string) error {
 	_ = proxySrv.Shutdown(shutdownCtx)
 	// 等账号池的后台任务写完再关库（deferred st.Close）。
 	cancel()
-	<-runDone
+	select {
+	case <-runDone:
+	case <-time.After(8 * time.Second): // docker stop 默认 10 秒后强杀
+		log.Warn("等待后台任务结束超时，直接退出")
+	}
 	log.Info("agy-rotate 已停止")
 	return err
 }

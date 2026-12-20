@@ -73,3 +73,19 @@ func TestFetchValidatedCAPEMRejectsForeignCA(t *testing.T) {
 		})
 	}
 }
+
+func TestFirstCertPEMDropsTrailingCerts(t *testing.T) {
+	a, _ := certs.LoadOrCreate(t.TempDir())
+	b, _ := certs.LoadOrCreate(t.TempDir())
+	both := append(append([]byte{}, a.CertPEM()...), b.CertPEM()...)
+	got, err := firstCertPEM(both)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(a.CertPEM()) {
+		t.Fatalf("应只保留第一张证书，得到 %d 字节（第一张 %d 字节）", len(got), len(a.CertPEM()))
+	}
+	if _, err := firstCertPEM([]byte("-----BEGIN EC PRIVATE KEY-----\nAA==\n-----END EC PRIVATE KEY-----\n")); err == nil {
+		t.Fatal("非证书 PEM 应报错")
+	}
+}
