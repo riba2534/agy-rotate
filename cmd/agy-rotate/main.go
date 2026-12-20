@@ -1,0 +1,236 @@
+// agy-rotate：Google Antigravity CLI（agy）的多账号池。
+//
+// 服务端（serve）在一个进程里运行本地代理、Web 看板和后台额度轮询；
+// 其余子命令在宿主机上运行，只通过看板 API 与服务交互。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/riba2534/agy-rotate/internal/certs"
+	"github.com/riba2534/agy-rotate/internal/googleapi"
+	"github.com/riba2534/agy-rotate/internal/pool"
+	"github.com/riba2534/agy-rotate/internal/proxy"
+	"github.com/riba2534/agy-rotate/internal/store"
+	"github.com/riba2534/agy-rotate/internal/web"
+)
+
+// version 在构建时用 -ldflags "-X main.version=..." 注入。
+var version = "dev"
+
+const (
+	defaultWebPort   = 18120
+	defaultProxyPort = 18121
+)
+
+const usage = `agy-rotate：agy 多账号池（自动换号 + Web 看板）
+
+服务端：
+  serve                 运行代理、看板和额度轮询（Docker 镜像的默认命令）
+  healthcheck           检查本机服务是否健康（容器健康检查用）
+
+宿主机：
+  setup                 生成 ~/.config/agy-rotate-docker（compose.yaml、.env、data/）
+  import <目录>         从验证程序的数据目录导入账号（accounts/*.token.json）
+  login                 在浏览器里授权一个新账号
+  status                列出账号状态和剩余额度
+  ca trust|untrust      把本地 CA 加入/移出系统信任（macOS，会弹出系统密码框）
+  shim install|uninstall  安装/卸载 ~/.local/bin/agy 包装脚本
+  doctor                检查服务、代理、CA 信任和包装脚本
+  version               打印版本
+
+服务地址默认 http://127.0.0.1:18120（看板）和 127.0.0.1:18121（代理），
+可用环境变量 AGY_ROTATE_SERVER、AGY_ROTATE_PROXY 覆盖。
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cmd, args := os.Args[1], os.Args[2:]
+	var err error
+	switch cmd {
+	case "serve":
+		err = cmdServe(ctx, args)
+	case "healthcheck":
+		err = cmdHealthcheck(ctx)
+	case "setup":
+		err = cmdSetup(ctx, args)
+	case "import":
+		err = cmdImport(ctx, args)
+	case "login":
+		err = cmdLogin(ctx, args)
+	case "status":
+		err = cmdStatus(ctx, args)
+	case "ca":
+		err = cmdCA(ctx, args)
+	case "shim":
+		err = cmdShim(ctx, args)
+	case "doctor":
+		err = cmdDoctor(ctx, args)
+	case "version", "--version", "-v":
+		fmt.Println(version)
+	case "help", "--help", "-h":
+		fmt.Print(usage)
+	default:
+		fmt.Fprintf(os.Stderr, "未知子命令 %q\n\n%s", cmd, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+}
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// ---------------------------------------------------------------- serve
+
+func cmdServe(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	dataDir := fs.String("data", envOr("AGY_ROTATE_DATA", defaultDataDir()), "数据目录（账号库、CA）")
+	webListen := fs.String("web", envOr("AGY_ROTATE_WEB_LISTEN", fmt.Sprintf("127.0.0.1:%d", defaultWebPort)), "看板监听地址")
+	proxyListen := fs.String("proxy", envOr("AGY_ROTATE_PROXY_LISTEN", fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)), "代理监听地址")
+	publicURL := fs.String("public-url", envOr("AGY_ROTATE_PUBLIC_URL", fmt.Sprintf("http://127.0.0.1:%d", defaultWebPort)), "浏览器访问看板的地址（OAuth 回调基于它）")
+	proxyAddr := fs.String("proxy-addr", envOr("AGY_ROTATE_PROXY_ADDR", fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)), "agy 连接代理用的地址（只用于页面说明）")
+	_ = fs.Parse(args)
+
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(log)
+
+	secret := strings.TrimSpace(os.Getenv("AGY_ROTATE_CLIENT_SECRET"))
+	if secret == "" {
+		return errors.New("缺少 AGY_ROTATE_CLIENT_SECRET：先在宿主机运行 agy-rotate setup")
+	}
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(*dataDir, 0o700); err != nil {
+		return err
+	}
+	st, err := store.Open(filepath.Join(*dataDir, "agy-rotate.db"))
+	if err != nil {
+		return fmt.Errorf("打开账号库: %w", err)
+	}
+	defer st.Close()
+
+	api := googleapi.New(secret)
+	p, err := pool.New(st, api, pool.Config{}, log)
+	if err != nil {
+		return fmt.Errorf("初始化账号池: %w", err)
+	}
+	ca, err := certs.LoadOrCreate(*dataDir)
+	if err != nil {
+		return fmt.Errorf("加载本地 CA: %w", err)
+	}
+
+	proxySrv := &http.Server{
+		Addr:              *proxyListen,
+		Handler:           proxy.New(proxy.Config{Rotator: p, CA: ca, Log: log}),
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       5 * time.Minute,
+	}
+	webSrv := &http.Server{
+		Addr: *webListen,
+		Handler: web.New(web.Config{
+			Ctl:       p,
+			OAuth:     api,
+			PublicURL: *publicURL,
+			CAPEM:     ca.CertPEM(),
+			ProxyAddr: *proxyAddr,
+			Log:       log,
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Minute,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errc := make(chan error, 2)
+	for _, srv := range []*http.Server{proxySrv, webSrv} {
+		ln, err := net.Listen("tcp", srv.Addr)
+		if err != nil {
+			return err
+		}
+		go func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errc <- err
+			}
+		}()
+	}
+	runDone := make(chan struct{})
+	go func() {
+		p.Run(ctx)
+		close(runDone)
+	}()
+	log.Info("agy-rotate 已启动", "version", version, "web", *webListen, "proxy", *proxyListen, "data", *dataDir)
+
+	select {
+	case <-ctx.Done():
+	case err = <-errc:
+	}
+	shutdownCtx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	defer done()
+	_ = webSrv.Shutdown(shutdownCtx)
+	_ = proxySrv.Shutdown(shutdownCtx)
+	// 等账号池的后台任务写完再关库（deferred st.Close）。
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(8 * time.Second): // docker stop 默认 10 秒后强杀
+		log.Warn("等待后台任务结束超时，直接退出")
+	}
+	log.Info("agy-rotate 已停止")
+	return err
+}
+
+func cmdHealthcheck(ctx context.Context) error {
+	addr := envOr("AGY_ROTATE_WEB_LISTEN", fmt.Sprintf("127.0.0.1:%d", defaultWebPort))
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/healthz", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthz HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func defaultDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "data"
+	}
+	return filepath.Join(home, ".config", "agy-rotate-docker", "data")
+}
