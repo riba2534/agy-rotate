@@ -7,9 +7,14 @@ TERMINAL_MODE={{shq .TerminalMode}}
 REMOTE_MODE={{if .RemoteMode}}'1'{{else}}'0'{{end}}
 CLIENT_CONFIG={{shq .ClientConfigDir}}
 AGENT_BINARY={{shq .AgentBinary}}
+CLIENT_CA_BUNDLE="$CLIENT_CONFIG/ca-bundle.pem"
 
 # 远程模式每次为一个 agy 进程启动带 session 的本地 agent。
 if [ "$REMOTE_MODE" = "1" ] && [ -z "$AGY_ROTATE_BYPASS" ]; then
+  if [ -f "$CLIENT_CA_BUNDLE" ]; then
+    SSL_CERT_FILE="$CLIENT_CA_BUNDLE"
+    export SSL_CERT_FILE
+  fi
   SESSION="${AGY_ROTATE_SESSION_ID:-}"
   if [ -z "$SESSION" ]; then
     SESSION="agy-$(date +%s)-$$-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
