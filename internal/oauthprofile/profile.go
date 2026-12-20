@@ -1,0 +1,165 @@
+// Package oauthprofile discovers and validates the OAuth client embedded in agy.
+package oauthprofile
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+type Profile struct {
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret,omitempty"`
+	Source       string `json:"source,omitempty"`
+	AgyPath      string `json:"agy_path,omitempty"`
+	AgyVersion   string `json:"agy_version,omitempty"`
+}
+
+const DefaultClientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+const DefaultTokenURL = "https://oauth2.googleapis.com/token"
+
+var (
+	clientIDRe = regexp.MustCompile(`[0-9]{6,}-[a-z0-9-]+\.apps\.googleusercontent\.com`)
+	secretRe   = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{28}`)
+	execRe     = regexp.MustCompile(`\bexec\s+["']([^"']+)["']`)
+)
+
+// Discover scans an agy executable and validates candidate client id/secret pairs
+// with a fake refresh token. A valid client returns invalid_grant. No token is
+// returned or persisted by this package.
+func Discover(ctx context.Context, hc *http.Client, tokenURL, binaryPath string) (Profile, error) {
+	if strings.TrimSpace(binaryPath) == "" {
+		return Profile{}, errors.New("oauth profile: agy path is empty")
+	}
+	ids, secrets, err := scanCandidates(binaryPath)
+	if err != nil {
+		return Profile{}, err
+	}
+	if len(ids) == 0 {
+		ids = []string{DefaultClientID}
+	}
+	if len(secrets) == 0 {
+		return Profile{}, fmt.Errorf("%s 里没有找到 OAuth client secret", binaryPath)
+	}
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	if tokenURL == "" {
+		tokenURL = DefaultTokenURL
+	}
+	for _, id := range ids {
+		for _, secret := range secrets {
+			reason, err := probe(ctx, hc, tokenURL, id, secret)
+			if err != nil {
+				return Profile{}, err
+			}
+			if reason == "invalid_grant" {
+				return Profile{ClientID: id, ClientSecret: secret, Source: "agy-binary", AgyPath: binaryPath}, nil
+			}
+		}
+	}
+	return Profile{}, fmt.Errorf("%s 里没有找到可验证的 OAuth client profile（client id %d 个、secret %d 个）", binaryPath, len(ids), len(secrets))
+}
+
+func DiscoverAgy(ctx context.Context, hc *http.Client, tokenURL string) (Profile, error) {
+	path, err := FindAgyBinary()
+	if err != nil {
+		return Profile{}, err
+	}
+	p, err := Discover(ctx, hc, tokenURL, path)
+	if err != nil {
+		return Profile{}, err
+	}
+	p.AgyPath = path
+	return p, nil
+}
+
+func FindAgyBinary() (string, error) {
+	p, err := exec.LookPath("agy")
+	if err != nil {
+		return "", fmt.Errorf("找不到 agy：%w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	head, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return "", err
+	}
+	if !bytes.HasPrefix(head, []byte("#!")) {
+		return resolved, nil
+	}
+	m := execRe.FindSubmatch(head)
+	if m == nil {
+		return "", fmt.Errorf("%s 是脚本但没有找到 exec 目标", resolved)
+	}
+	target, err := filepath.EvalSymlinks(string(m[1]))
+	if err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+func scanCandidates(path string) ([]string, []string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取 agy：%w", err)
+	}
+	ids := uniqueMatches(clientIDRe, b)
+	secrets := uniqueMatches(secretRe, b)
+	return ids, secrets, nil
+}
+
+func uniqueMatches(re *regexp.Regexp, b []byte) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range re.FindAll(b, -1) {
+		s := string(m)
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func probe(ctx context.Context, hc *http.Client, tokenURL, clientID, secret string) (string, error) {
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"1//agy-rotate-profile-probe"}, "client_id": {clientID}, "client_secret": {secret}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("OAuth client 验证失败：%w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(raw, &e) == nil && e.Error != "" {
+		return e.Error, nil
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return "", nil
+	}
+	return "", nil
+}
