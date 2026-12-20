@@ -1,0 +1,21 @@
+#!/bin/sh
+# agy-rotate shim
+# 由 `agy-rotate shim install` 生成，卸载用 `agy-rotate shim uninstall`。
+# agy-rotate 在线时让 agy 走本地代理（按请求换号）；不在线或设置了 AGY_ROTATE_BYPASS=1 时直接运行原版 agy。
+REAL_AGY={{shq .RealAgy}}
+PROXY={{shq .ProxyAddr}}
+TERMINAL_MODE={{shq .TerminalMode}}
+
+if [ -z "$AGY_ROTATE_BYPASS" ] && curl -fsS -m 1 -o /dev/null "http://$PROXY/healthz" 2>/dev/null; then
+  if [ "$1" = "acp" ]; then
+    shift
+    case " $* " in
+      *" --cloud_code_endpoint"*) exec "$REAL_AGY" acp "$@" ;;
+    esac
+    exec "$REAL_AGY" acp --cloud_code_endpoint "http://$PROXY" "$@"
+  fi
+  if [ "$TERMINAL_MODE" = "proxy" ]; then
+    HTTPS_PROXY="http://$PROXY" https_proxy="http://$PROXY" exec "$REAL_AGY" "$@"
+  fi
+fi
+exec "$REAL_AGY" "$@"
