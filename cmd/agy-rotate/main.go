@@ -125,6 +125,9 @@ func cmdServe(ctx context.Context, args []string) error {
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		return err
 	}
+	if err := os.Chmod(*dataDir, 0o700); err != nil {
+		return err
+	}
 	st, err := store.Open(filepath.Join(*dataDir, "agy-rotate.db"))
 	if err != nil {
 		return fmt.Errorf("打开账号库: %w", err)
@@ -177,7 +180,11 @@ func cmdServe(ctx context.Context, args []string) error {
 			}
 		}()
 	}
-	go p.Run(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		p.Run(ctx)
+		close(runDone)
+	}()
 	log.Info("agy-rotate 已启动", "version", version, "web", *webListen, "proxy", *proxyListen, "data", *dataDir)
 
 	select {
@@ -188,6 +195,9 @@ func cmdServe(ctx context.Context, args []string) error {
 	defer done()
 	_ = webSrv.Shutdown(shutdownCtx)
 	_ = proxySrv.Shutdown(shutdownCtx)
+	// 等账号池的后台任务写完再关库（deferred st.Close）。
+	cancel()
+	<-runDone
 	log.Info("agy-rotate 已停止")
 	return err
 }

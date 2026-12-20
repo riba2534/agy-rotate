@@ -1,7 +1,10 @@
 .git
-bin
-dist
-*.db
-*.pem
-*.key
-.env
+**/bin
+**/dist
+**/*.db
+**/*.db-journal
+**/*.pem
+**/*.key
+**/.env
+**/.env.*
+**/client.json

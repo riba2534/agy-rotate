@@ -82,6 +82,7 @@ func TestShim(t *testing.T) {
 		{"ACP 已指定 endpoint 不重复加", up, "proxy", nil, []string{"acp", "--cloud_code_endpoint", "http://other"}, "proxy= args=acp --cloud_code_endpoint http://other"},
 		{"服务不在线直连", down, "proxy", nil, []string{"acp"}, "proxy= args=acp"},
 		{"BYPASS 直连", up, "proxy", []string{"AGY_ROTATE_BYPASS=1"}, []string{"-p", "hi"}, "proxy= args=-p hi"},
+		{"环境代理不影响健康检查", up, "proxy", []string{"http_proxy=http://" + down, "HTTP_PROXY=http://" + down, "ALL_PROXY=http://" + down}, []string{"-p", "hi"}, "proxy=http://" + up + " args=-p hi"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
