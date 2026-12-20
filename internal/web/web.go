@@ -247,24 +247,41 @@ func (s *server) importAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 // reply 写回 Controller 调用的结果：err 非空时按错误类型选状态码；v 为 nil 时写 {"ok":true}。
+// 只有服务端或上游的问题（5xx）记告警日志，调用方的问题（404、400）不记。
 func (s *server) reply(w http.ResponseWriter, r *http.Request, v any, err error) {
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, model.ErrNotFound) {
+		_, upstream := errors.AsType[*model.APIError](err)
+		switch {
+		case errors.Is(err, model.ErrNotFound):
 			status = http.StatusNotFound
-		} else if _, ok := errors.AsType[*model.APIError](err); ok {
+		case errors.Is(err, model.ErrInvalid):
+			status = http.StatusBadRequest
+		case upstream:
 			status = http.StatusBadGateway
 		}
-		if status != http.StatusNotFound {
+		if status >= http.StatusInternalServerError {
 			s.log.Warn("web: 请求失败", "method", r.Method, "path", r.URL.Path, "err", err)
 		}
-		writeError(w, status, err.Error())
+		writeError(w, status, publicMessage(err))
 		return
 	}
 	if v == nil {
 		v = map[string]bool{"ok": true}
 	}
 	writeJSON(w, http.StatusOK, v)
+}
+
+// publicMessage 是返回给浏览器的错误说明。错误链里有 *model.APIError 时，去掉其中上游的原始响应体，
+// 只保留操作、状态码、原因和 message；完整错误只进日志。其余错误都是本进程生成的说明，原样返回。
+func publicMessage(err error) string {
+	msg := err.Error()
+	if ae, ok := errors.AsType[*model.APIError](err); ok && ae.Body != "" {
+		safe := *ae
+		safe.Body = ""
+		msg = strings.Replace(msg, ae.Error(), strings.TrimSpace(safe.Error()), 1)
+	}
+	return msg
 }
 
 // decodeJSON 读取不超过 limit 字节的 JSON 请求体。失败时已写回错误响应，返回 false。
