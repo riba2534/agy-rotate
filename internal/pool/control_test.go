@@ -310,3 +310,20 @@ func TestStateSortsNoteNaturally(t *testing.T) {
 	}
 	eqSlice(t, "排序", names(s.Accounts), []string{"d@x", "b@x", "e@x", "a@x", "c@x", "f@x"})
 }
+
+func TestValidationErrorsAreErrInvalid(t *testing.T) {
+	e := newEnv(t, []model.Account{acct("a@x", nil)})
+	ctx := context.Background()
+	_, errNoEmail := e.p.Import(ctx, []model.ImportItem{{Email: " ", RefreshToken: "r"}})
+	_, errNoRT := e.p.Import(ctx, []model.ImportItem{{Email: "new@x"}})
+	_, errAdd := e.p.AddAccount(ctx, model.OAuthToken{Email: "new@x", AccessToken: "t"}, "")
+	errThreshold := e.p.SetThreshold(ctx, 0.95)
+	for name, err := range map[string]error{"Import 缺邮箱": errNoEmail, "Import 缺 refresh_token": errNoRT, "AddAccount": errAdd, "SetThreshold": errThreshold} {
+		if !errors.Is(err, model.ErrInvalid) {
+			t.Errorf("%s: 应包装 ErrInvalid，得到 %v", name, err)
+		}
+	}
+	if err := e.p.SetEnabled(ctx, "nobody@x", true); errors.Is(err, model.ErrInvalid) {
+		t.Fatal("账号不存在不是参数错误")
+	}
+}

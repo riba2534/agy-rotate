@@ -11,50 +11,64 @@ import (
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
-// RefreshQuota 立即刷新一个账号的额度。状态不是 active/error 的账号等同 Recheck。
+// checkMode 是检查的方式。
+type checkMode int
+
+const (
+	checkQuota  checkMode = iota // 刷新额度：非 active/error 的号额外调 loadCodeAssist
+	checkFull                    // 自动复查（Run、Import）：每次调 loadCodeAssist
+	checkManual                  // 显式 Recheck、重新授权：唯一能把 tos_suspended 恢复的方式
+)
+
+// RefreshQuota 立即刷新一个账号的额度。状态不是 active/error 的账号等同 Recheck；tos_suspended 的号跳过。
 func (p *Pool) RefreshQuota(ctx context.Context, email string) error {
-	return p.check(ctx, email, false)
+	return p.check(ctx, email, checkQuota)
 }
 
 // Recheck 重新调用 loadCodeAssist 和额度接口，并据结果更新账号状态。
 func (p *Pool) Recheck(ctx context.Context, email string) error {
-	return p.check(ctx, email, true)
+	return p.check(ctx, email, checkManual)
 }
 
-func (p *Pool) check(ctx context.Context, email string, full bool) error {
-	key := "quota:" + email
-	if full {
-		key = "recheck:" + email
-	}
+func (p *Pool) check(ctx context.Context, email string, mode checkMode) error {
+	key := fmt.Sprintf("%d:%s", mode, email)
 	_, err := p.checks.do(ctx, key, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, p.runCheck(ctx, email, full)
+		return struct{}{}, p.runCheck(ctx, email, mode)
 	})
 	return err
 }
 
 // runCheck 依次取令牌、按需 loadCodeAssist、查额度，并据结果更新账号。
-func (p *Pool) runCheck(ctx context.Context, email string, full bool) error {
-	var load, force bool
-	var project string
-	err := p.update(email, func(a *model.Account) {
-		a.CheckedAt = p.now()
-		project = a.Project
-		// 非 active/error 的号额度接口能通不代表已恢复，要重新看 loadCodeAssist
-		load = full || project == "" || a.Status != model.StatusActive && a.Status != model.StatusError
-		// 需要重新授权的号缓存的 access token 可能还没过期，强制刷新才能确认 refresh_token 是否可用
-		force = a.Status == model.StatusReauthRequired
-	})
-	if errors.Is(err, model.ErrNotFound) {
-		return err
+// 检查期间状态被别处改过（例如推理请求返回 403）时，不用检查结果覆盖状态。
+func (p *Pool) runCheck(ctx context.Context, email string, mode checkMode) error {
+	p.mu.Lock()
+	a, ok := p.accounts[email]
+	if !ok {
+		p.mu.Unlock()
+		return notFound(email)
 	}
+	if a.Status == model.StatusTOSSuspended && mode != checkManual {
+		// 静默封禁的号额度接口一切正常，只有生成请求返回 403，自动流程不能把它放回轮换
+		p.mu.Unlock()
+		return nil
+	}
+	a.CheckedAt = p.now() // 各条结束路径都会写穿 Store
+	ver := p.statusVer[email]
+	project := a.Project
+	// 非 active/error 的号额度接口能通不代表已恢复，要重新看 loadCodeAssist
+	load := mode != checkQuota || project == "" || a.Status != model.StatusActive && a.Status != model.StatusError
+	// 需要重新授权的号缓存的 access token 可能还没过期，强制刷新才能确认 refresh_token 是否可用
+	force := a.Status == model.StatusReauthRequired
+	p.mu.Unlock()
+
 	tok, err := p.Token(ctx, email, force)
 	if err != nil {
-		return p.checkFailed(email, err)
+		return p.checkFailed(email, err, ver)
 	}
 	if load {
 		ca, err := p.api.LoadCodeAssist(ctx, tok)
 		if err != nil {
-			return p.checkFailed(email, err)
+			return p.checkFailed(email, err, ver)
 		}
 		if ca.Project != "" {
 			project = ca.Project
@@ -64,7 +78,7 @@ func (p *Pool) runCheck(ctx context.Context, email string, full bool) error {
 			a.TierID, a.TierName, a.PaidTier, a.ValidationURL = ca.TierID, ca.TierName, ca.PaidTier, ca.ValidationURL
 		}
 		if ca.ValidationURL != "" {
-			p.setStatus(email, model.StatusValidationRequired, "Google 要求人工验证", apply)
+			p.setStatus(email, model.StatusValidationRequired, "Google 要求人工验证", apply, ver)
 			return nil
 		}
 		if err := p.update(email, apply); errors.Is(err, model.ErrNotFound) {
@@ -73,31 +87,35 @@ func (p *Pool) runCheck(ctx context.Context, email string, full bool) error {
 	}
 	q, err := p.api.QuotaSummary(ctx, tok, project)
 	if err != nil {
-		return p.checkFailed(email, err)
+		return p.checkFailed(email, err, ver)
 	}
 	// Quota 只整体替换、不原地修改，State 和 Store 快照可以安全共享指针
 	p.setStatus(email, model.StatusActive, "", func(a *model.Account) {
 		a.Quota = &q
 		a.ValidationURL = ""
-	})
+	}, ver)
 	return nil
 }
 
 // checkFailed 处理检查失败：账号层面的问题直接改状态；临时错误只记在 StatusDetail，
-// 连续 maxCheckFailures 次才把 active 改成 error。
-func (p *Pool) checkFailed(email string, err error) error {
+// 连续 maxCheckFailures 次才把 active 改成 error。检查期间状态被别处改过时不动状态和说明。
+func (p *Pool) checkFailed(email string, err error, ver int64) error {
 	if errors.Is(err, model.ErrNotFound) {
 		return err
 	}
 	if st, ok := model.StatusForError(err); ok {
-		p.setStatus(email, st, err.Error(), nil)
+		p.setStatus(email, st, err.Error(), nil, ver)
 		return err
 	}
 	var toError bool
 	p.update(email, func(a *model.Account) {
 		p.failures[email]++
+		if p.statusVer[email] != ver {
+			return
+		}
 		a.StatusDetail = "上次检查失败：" + err.Error()
 		if p.failures[email] >= maxCheckFailures && a.Status == model.StatusActive {
+			p.statusVer[email]++
 			a.Status, toError = model.StatusError, true
 		}
 	})
@@ -114,7 +132,7 @@ func (p *Pool) RefreshAll(ctx context.Context) error {
 	p.mu.Lock()
 	for _, a := range p.accounts {
 		if a.Enabled && a.RefreshToken != "" {
-			jobs = append(jobs, job{email: a.Email})
+			jobs = append(jobs, job{a.Email, checkQuota})
 		}
 	}
 	p.mu.Unlock()
@@ -123,10 +141,10 @@ func (p *Pool) RefreshAll(ctx context.Context) error {
 	return nil
 }
 
-// job 是一次后台检查；full 为 true 时做 Recheck，否则只刷新额度。
+// job 是一次后台检查。
 type job struct {
 	email string
-	full  bool
+	mode  checkMode
 }
 
 func sortJobs(jobs []job) {
@@ -148,7 +166,7 @@ func (p *Pool) serial(ctx context.Context, jobs []job) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := p.check(ctx, j.email, j.full); err != nil {
+		if err := p.check(ctx, j.email, j.mode); err != nil {
 			p.log.Warn("检查账号失败", "email", j.email, "err", err)
 		}
 	}
@@ -195,11 +213,11 @@ func (p *Pool) dueJobs(now time.Time) []job {
 		switch a.Status {
 		case model.StatusActive:
 			if now.Sub(a.CheckedAt) >= p.cfg.QuotaInterval || resetSinceCheck(a, now) {
-				jobs = append(jobs, job{email: a.Email})
+				jobs = append(jobs, job{a.Email, checkQuota})
 			}
 		case model.StatusValidationRequired, model.StatusError:
 			if now.Sub(a.CheckedAt) >= p.cfg.RecheckInterval {
-				jobs = append(jobs, job{email: a.Email, full: true})
+				jobs = append(jobs, job{a.Email, checkFull})
 			}
 		}
 	}
