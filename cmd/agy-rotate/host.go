@@ -119,6 +119,8 @@ func cmdSetup(ctx context.Context, args []string) error {
 		secret = os.Getenv("AGY_ROTATE_CLIENT_SECRET")
 		fmt.Println("使用环境变量 AGY_ROTATE_CLIENT_SECRET")
 	default:
+		// 已安装的包装脚本在 PATH 里排在原版 agy 前面，探测时要跳过它。
+		os.Setenv("PATH", pathWithout(os.Getenv("PATH"), shimDir()))
 		bin, err := googleapi.FindAgyBinary()
 		if err != nil {
 			return fmt.Errorf("找不到 agy，无法探测 client secret（也可以设置环境变量 AGY_ROTATE_CLIENT_SECRET）：%w", err)
@@ -367,8 +369,8 @@ func cmdStatus(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
 			statusText(a.Status, a.Enabled), a.Email, a.Note,
-			bucketText(a.Quota, model.GroupGemini, "5h"), bucketText(a.Quota, model.GroupGemini, "weekly"),
-			bucketText(a.Quota, model.Group3P, "5h"), bucketText(a.Quota, model.Group3P, "weekly"),
+			bucketText(a.Quota, model.GroupGemini, "5h", st.Now), bucketText(a.Quota, model.GroupGemini, "weekly", st.Now),
+			bucketText(a.Quota, model.Group3P, "5h", st.Now), bucketText(a.Quota, model.Group3P, "weekly", st.Now),
 			a.Requests24h.Total, strings.Join(cds, "；"))
 	}
 	tw.Flush()
@@ -389,17 +391,33 @@ func countActive(accs []model.AccountView) int {
 	return n
 }
 
-func bucketText(q *model.Quota, g model.Group, window string) string {
+// bucketText 显示一个窗口的剩余比例；已过重置时间的窗口按 100% 显示（与选号逻辑一致）。
+func bucketText(q *model.Quota, g model.Group, window string, now time.Time) string {
 	gq := q.Find(g)
 	if gq == nil {
 		return "-"
 	}
 	for _, b := range gq.Buckets {
-		if b.Window == window {
-			return fmt.Sprintf("%.0f%%", b.Remaining*100)
+		if b.Window != window {
+			continue
 		}
+		if !b.ResetTime.IsZero() && !b.ResetTime.After(now) {
+			return "100%"
+		}
+		return fmt.Sprintf("%.0f%%", b.Remaining*100)
 	}
 	return "-"
+}
+
+// pathWithout 从 PATH 列表里去掉目录 dir。
+func pathWithout(path, dir string) string {
+	var keep []string
+	for _, d := range filepath.SplitList(path) {
+		if filepath.Clean(d) != filepath.Clean(dir) {
+			keep = append(keep, d)
+		}
+	}
+	return strings.Join(keep, string(os.PathListSeparator))
 }
 
 // ---------------------------------------------------------------- ca
