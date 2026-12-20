@@ -53,15 +53,19 @@ func StatusForError(err error) (Status, bool) {
 	if ae.Reason == "invalid_grant" {
 		return StatusReauthRequired, true
 	}
-	return ClassifyBody(ae.Reason + " " + ae.Message + " " + ae.Body)
+	return ClassifyHTTP(ae.Status, ae.Reason+" "+ae.Message+" "+ae.Body)
 }
 
-// ClassifyBody 从上游错误文本里识别账号层面的问题。
-func ClassifyBody(text string) (Status, bool) {
+// ClassifyHTTP 从上游错误响应里识别账号层面的问题（要求人工验证、违反服务条款）。
+// 只认 403：其他状态的错误体可能回显请求内容（例如工具输出里恰好有 TOS_VIOLATION 字样），不能据此停用账号。
+func ClassifyHTTP(status int, body string) (Status, bool) {
+	if status != http.StatusForbidden {
+		return "", false
+	}
 	switch {
-	case strings.Contains(text, "VALIDATION_REQUIRED"):
+	case strings.Contains(body, "VALIDATION_REQUIRED"):
 		return StatusValidationRequired, true
-	case strings.Contains(text, "TOS_VIOLATION"), strings.Contains(text, "violation of Terms of Service"):
+	case strings.Contains(body, "TOS_VIOLATION"), strings.Contains(body, "violation of Terms of Service"):
 		return StatusTOSSuspended, true
 	}
 	return "", false
