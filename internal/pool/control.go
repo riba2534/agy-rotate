@@ -136,7 +136,7 @@ func (p *Pool) AddAccount(ctx context.Context, tok model.OAuthToken, note string
 	return p.view(a, counts, now), nil
 }
 
-// Import 批量新增或更新账号，Recheck 在后台串行进行，本身立即返回。
+// Import 批量新增或更新账号，本身立即返回；复查在后台串行进行，不会恢复 tos_suspended 的号。
 func (p *Pool) Import(ctx context.Context, items []model.ImportItem) (model.ImportResult, error) {
 	emails, res, err := p.upsert(slices.Clone(items))
 	if err != nil || len(emails) == 0 {
@@ -145,7 +145,7 @@ func (p *Pool) Import(ctx context.Context, items []model.ImportItem) (model.Impo
 	p.addEvent(model.EventAccount, "", "", fmt.Sprintf("导入账号：新增 %d 个，更新 %d 个", res.Added, res.Updated))
 	jobs := make([]job, len(emails))
 	for i, e := range emails {
-		jobs[i] = job{email: e, full: true}
+		jobs[i] = job{e, checkFull}
 	}
 	p.goTask(func(ctx context.Context) { p.serial(ctx, jobs) })
 	return res, nil
@@ -167,10 +167,10 @@ func (p *Pool) upsert(items []model.ImportItem) ([]string, model.ImportResult, e
 		switch {
 		case it.Email == "":
 			p.mu.Unlock()
-			return nil, res, errors.New("账号邮箱为空")
+			return nil, res, fmt.Errorf("%w: 账号邮箱为空", model.ErrInvalid)
 		case !exists && !seen[it.Email] && it.RefreshToken == "":
 			p.mu.Unlock()
-			return nil, res, fmt.Errorf("新账号 %s 缺少 refresh_token", it.Email)
+			return nil, res, fmt.Errorf("%w: 新账号 %s 缺少 refresh_token", model.ErrInvalid, it.Email)
 		}
 		if !seen[it.Email] {
 			seen[it.Email] = true
@@ -267,6 +267,8 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 	if ok {
 		delete(p.accounts, email)
 		delete(p.failures, email)
+		delete(p.statusVer, email)
+		delete(p.queued, email)
 		for k := range p.cooldowns {
 			if k.email == email {
 				delete(p.cooldowns, k)
@@ -303,7 +305,7 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 // SetThreshold 设置换号阈值，范围 [0, 0.9]。
 func (p *Pool) SetThreshold(ctx context.Context, v float64) error {
 	if !validThreshold(v) {
-		return fmt.Errorf("阈值必须在 0 到 0.9 之间，收到 %v", v)
+		return fmt.Errorf("%w: 阈值必须在 0 到 0.9 之间，收到 %v", model.ErrInvalid, v)
 	}
 	p.mu.Lock()
 	p.threshold = v

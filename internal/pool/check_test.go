@@ -119,7 +119,7 @@ func TestRecheckReauthForcesTokenRefresh(t *testing.T) {
 	eq(t, "状态", e.st.account(t, "a@x").Status, model.StatusActive)
 
 	e.api.set(func(f *fakeAPI) { f.refreshErr["a@x"] = invalidGrant() })
-	e.p.setStatus("a@x", model.StatusReauthRequired, "", nil)
+	e.p.setStatus("a@x", model.StatusReauthRequired, "", nil, anyVer)
 	e.p.Recheck(context.Background(), "a@x")
 	eq(t, "refresh_token 仍失效", e.st.account(t, "a@x").Status, model.StatusReauthRequired)
 }
@@ -206,4 +206,77 @@ func TestRunStopsBackgroundTasks(t *testing.T) {
 	e.p.Report(context.Background(), model.Attempt{Email: "a@x", Group: gem, Status: 429, Body: []byte(`{}`)})
 	e.p.tasks.Wait()
 	eq(t, "退出后不再查额度", e.api.quotaCount("a@x"), 1)
+}
+
+func TestTOSSuspendedOnlyRestoredExplicitly(t *testing.T) {
+	tos := acct("tos@x", pro(1, 1))
+	tos.Status, tos.CheckedAt = model.StatusTOSSuspended, t0.Add(-7*time.Hour)
+	e := newEnv(t, []model.Account{tos})
+	ctx := context.Background()
+
+	if err := e.p.RefreshQuota(ctx, "tos@x"); err != nil {
+		t.Fatal(err)
+	}
+	e.p.RefreshAll(ctx)
+	e.p.tasks.Wait()
+	if _, err := e.p.Import(ctx, []model.ImportItem{{Email: "tos@x", RefreshToken: rtPrefix + "tos@x"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.p.tasks.Wait()
+	e.p.tick(ctx)
+	eq(t, "自动流程不恢复", e.st.account(t, "tos@x").Status, model.StatusTOSSuspended)
+	eq(t, "也不查额度", e.api.quotaCount("tos@x"), 0)
+
+	if err := e.p.Recheck(ctx, "tos@x"); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "显式 Recheck 恢复", e.st.account(t, "tos@x").Status, model.StatusActive)
+
+	e.p.setStatus("tos@x", model.StatusTOSSuspended, "", nil, anyVer)
+	tok := model.OAuthToken{Email: "tos@x", RefreshToken: rtPrefix + "tos@x", AccessToken: atPrefix + "tos@x#0", Expiry: t0.Add(time.Hour)}
+	if _, err := e.p.AddAccount(ctx, tok, ""); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "重新授权恢复", e.st.account(t, "tos@x").Status, model.StatusActive)
+}
+
+func TestCheckDoesNotOverwriteConcurrentStatusChange(t *testing.T) {
+	e := newEnv(t, []model.Account{acct("a@x", pro(1, 1))})
+	gate := make(chan struct{})
+	q := pro(0.7, 1)
+	e.api.set(func(f *fakeAPI) { f.quotaGate, f.quota["a@x"] = gate, q })
+	done := make(chan error)
+	go func() { done <- e.p.RefreshQuota(context.Background(), "a@x") }()
+	if !eventually(5*time.Second, func() bool { return e.api.quotaCount("a@x") == 1 }) {
+		t.Fatal("检查没有开始")
+	}
+	body := `{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`
+	e.p.Report(context.Background(), model.Attempt{Email: "a@x", Group: gem, Method: "streamGenerateContent", Status: 403, Body: []byte(body)})
+	close(gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got := e.st.account(t, "a@x")
+	eq(t, "保留检查期间改的状态", got.Status, model.StatusValidationRequired)
+	eq(t, "保留状态说明", got.StatusDetail, "streamGenerateContent 返回 HTTP 403")
+	eq(t, "额度照常更新", got.Quota.Groups[0].Buckets[0].Remaining, 0.7)
+	eq(t, "status 事件数", len(e.st.eventsOf(model.EventStatus)), 1)
+}
+
+func TestCheckTemporaryFailureKeepsConcurrentStatus(t *testing.T) {
+	e := newEnv(t, []model.Account{acct("a@x", pro(1, 1))})
+	gate := make(chan struct{})
+	e.api.set(func(f *fakeAPI) { f.quotaGate, f.quotaErr["a@x"] = gate, errTemp })
+	done := make(chan error)
+	go func() { done <- e.p.RefreshQuota(context.Background(), "a@x") }()
+	if !eventually(5*time.Second, func() bool { return e.api.quotaCount("a@x") == 1 }) {
+		t.Fatal("检查没有开始")
+	}
+	body := `{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service."}}`
+	e.p.Report(context.Background(), model.Attempt{Email: "a@x", Group: gem, Method: "streamGenerateContent", Status: 403, Body: []byte(body)})
+	close(gate)
+	<-done
+	got := e.st.account(t, "a@x")
+	eq(t, "状态", got.Status, model.StatusTOSSuspended)
+	eq(t, "说明不被检查失败覆盖", got.StatusDetail, "streamGenerateContent 返回 HTTP 403")
 }
