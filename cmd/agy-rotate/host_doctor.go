@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
-	"github.com/riba2534/agy-rotate/internal/model"
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"strings"
+
+	"github.com/riba2534/agy-rotate/internal/model"
 )
 
 // ---------------------------------------------------------------- doctor
@@ -29,7 +31,11 @@ func cmdDoctor(ctx context.Context, _ []string) error {
 
 	var st model.State
 	if err := apiCall(ctx, http.MethodGet, "/api/state", nil, &st); err != nil {
-		check("账号", err, "")
+		if strings.Contains(err.Error(), "HTTP 401") {
+			fmt.Println("[提示] 账号：中心看板需要登录后才能读取账号池")
+		} else {
+			check("账号", err, "")
+		}
 	} else {
 		active := countActive(st.Accounts)
 		var e error
