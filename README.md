@@ -77,31 +77,14 @@ agy-rotate 把这些付费 Pro 号放进一个**账号池**，在本机起一个
 
 ### 整体结构
 
-```mermaid
-flowchart TB
-    subgraph Host["你的电脑"]
-        Agy["agy（终端）、agy acp（编辑器）<br/>请求里带的是 agy 自己登录的令牌"]
-        Shim["包装脚本 ~/.local/bin/agy<br/>服务在线才接入，不在线直接运行原版"]
-        Browser["浏览器"]
-        Agy --> Shim
-    end
-
-    subgraph Svc["agy-rotate 容器（Docker Compose）"]
-        Proxy{"代理 127.0.0.1:18121<br/>目标是 cloudcode-pa？"}
-        Rewrite["换上池里账号的令牌<br/>选号、失败时换号重发"]
-        Pool[("账号池（SQLite）<br/>令牌、额度、冷却")]
-        Web["看板 127.0.0.1:18120"]
-        Proxy -->|"是"| Rewrite
-        Rewrite <--> Pool
-        Web <--> Pool
-    end
-
-    Shim -->|"ACP：--cloud_code_endpoint<br/>终端：HTTPS_PROXY + 本地 CA"| Proxy
-    Browser --> Web
-    Rewrite --> CC["Google Cloud Code<br/>对话、模型列表、额度"]
-    Proxy -.->|"否：原样转发<br/>（只有终端模式会经过这里）"| Other["其他 Google 服务<br/>aicode.googleapis.com 等"]
-    Pool -->|"刷新令牌、查询额度"| OAuth["Google OAuth<br/>Cloud Code 额度接口"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg" />
+    <img src="docs/images/architecture-light.svg" alt="agy-rotate 系统架构：你的电脑（终端、编辑器、包装脚本、agy 进程、钥匙串、部署目录、浏览器、命令行）、agy-rotate 容器（代理、看板与 API、账号池）和 Google（Cloud Code、OAuth、其他服务）之间的调用、信任与挂载关系" />
+  </picture>
+  <br />
+  <sub>查看大图：<a href="docs/images/architecture-light.svg">浅色</a> · <a href="docs/images/architecture-dark.svg">深色</a></sub>
+</p>
 
 两种接入方式的区别：
 
@@ -121,31 +104,31 @@ flowchart TB
 
 所以 agy 以为自己在用自己登录的号，Google 收到的却是池里号的请求：agy 界面上的 “Account” 仍显示 agy 自己的号，而 `/quota` 里的额度、能用的模型都来自池里的号（见[日常使用](#日常使用)）。
 
-### 额度用尽时怎么换号
+### 一次请求的完整链路
 
-代理在 agy 看不到的地方完成换号和重发：
+从运行 `agy` 到拿到回复，包装脚本和代理里的每个判断、分支，以及出错时的换号重发回路：
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant A as agy
-    participant P as agy-rotate 代理
-    participant Pool as 账号池
-    participant G as Google Cloud Code
-    A->>P: 对话请求（模型 claude-opus-…，带 agy 自己的令牌）
-    P->>Pool: 取 Claude/GPT 组的当前号
-    Pool-->>P: P04 的令牌
-    P->>G: 换成 P04 的令牌发送
-    G-->>P: 429 额度用尽，2 小时后恢复
-    P->>Pool: 回报 429
-    Note over Pool: P04 的 Claude/GPT 组冷却 2 小时
-    P->>Pool: 重新取号（排除 P04）
-    Note over Pool: 当前号改为剩余最多的 P03
-    Pool-->>P: P03 的令牌
-    P->>G: 换成 P03 的令牌，重发同一个请求
-    G-->>P: 200 流式响应
-    P-->>A: 原样流式返回
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/request-flow-dark.svg" />
+    <img src="docs/images/request-flow-light.svg" alt="一次请求的完整链路：包装脚本判断是否接入代理，代理按目标域名分流、按分组选号、取令牌并改写请求，再按 Google 的响应原样返回或换号重发" />
+  </picture>
+  <br />
+  <sub>查看大图：<a href="docs/images/request-flow-light.svg">浅色</a> · <a href="docs/images/request-flow-dark.svg">深色</a></sub>
+</p>
+
+### 时序：一次会话里发生了什么
+
+启动、加载额度、正常对话、额度用尽换号、令牌被拒后刷新、后台轮询六个阶段里，各方之间的消息顺序：
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/sequence-dark.svg" />
+    <img src="docs/images/sequence-light.svg" alt="时序图：启动、加载账号与额度、正常对话、额度用尽换号重发、令牌被拒后刷新重发、后台轮询六个阶段的消息顺序" />
+  </picture>
+  <br />
+  <sub>查看大图：<a href="docs/images/sequence-light.svg">浅色</a> · <a href="docs/images/sequence-dark.svg">深色</a></sub>
+</p>
 
 ## 快速开始
 
@@ -379,5 +362,8 @@ make image    # 构建镜像 agy-rotate:local
 | `internal/web` | 看板页面与 API |
 | `internal/fsutil` | 原子写文件 |
 | `deploy` | `compose.yaml` 与包装脚本模板 |
+| `docs/diagrams` | README 里三张图的生成脚本 |
 
 手工用 curl 测代理时，要带上 agy 的 `User-Agent`（形如 `antigravity/cli/<版本> (aidev_client; …)`）。代理原样转发这个请求头，用 curl 默认的 User-Agent，Google 会回 403 `SUBSCRIPTION_REQUIRED`，这不是账号的问题。
+
+README 里的架构图、请求链路图和时序图由 `docs/diagrams/build.py` 生成（只用 Python 标准库），改图后运行 `uv run python3 docs/diagrams/build.py`，会重新写出 `docs/images/` 下浅色、深色两套 SVG。

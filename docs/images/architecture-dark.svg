@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1128" viewBox="0 0 1000 1128" role="img" aria-labelledby="t d">
+<title id="t">agy-rotate 系统架构</title>
+<desc id="d">agy 的 Cloud Code 请求经包装脚本进入本机代理，代理换上付费 Pro 账号池的令牌后发给 Google；看板和命令行管理账号池，后台定时刷新令牌和额度。</desc>
+<defs><linearGradient id="logo" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4285F4"/><stop offset="1" stop-color="#6D28D9"/></linearGradient><filter id="shadow" x="-10%" y="-10%" width="120%" height="140%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000000" flood-opacity="0.45"/></filter><marker id="ah-api" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-api"/></marker><marker id="ah-mgmt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-mgmt"/></marker><marker id="ah-req" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-req"/></marker><marker id="ah-trust" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-trust"/></marker></defs>
+<style>text{font-family:-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", Helvetica, Arial, sans-serif;} .t{fill:#E6EDF3;} .m{fill:#A0AAB6;} .f{fill:#6E7681;} .on-accent{fill:#fff;} .fill-bg{fill:#0D1117;} .st-bg{stroke:#0D1117;} .c-bg{fill:#0D1117;} .ln-bg{stroke:#0D1117;} .ic-bg{stroke:#0D1117;} .ah-bg{fill:#0D1117;} .fill-frame{fill:#30363D;} .st-frame{stroke:#30363D;} .c-frame{fill:#30363D;} .ln-frame{stroke:#30363D;} .ic-frame{stroke:#30363D;} .ah-frame{fill:#30363D;} .fill-text{fill:#E6EDF3;} .st-text{stroke:#E6EDF3;} .c-text{fill:#E6EDF3;} .ln-text{stroke:#E6EDF3;} .ic-text{stroke:#E6EDF3;} .ah-text{fill:#E6EDF3;} .fill-muted{fill:#A0AAB6;} .st-muted{stroke:#A0AAB6;} .c-muted{fill:#A0AAB6;} .ln-muted{stroke:#A0AAB6;} .ic-muted{stroke:#A0AAB6;} .ah-muted{fill:#A0AAB6;} .fill-faint{fill:#6E7681;} .st-faint{stroke:#6E7681;} .c-faint{fill:#6E7681;} .ln-faint{stroke:#6E7681;} .ic-faint{stroke:#6E7681;} .ah-faint{fill:#6E7681;} .fill-card{fill:#161B22;} .st-card{stroke:#161B22;} .c-card{fill:#161B22;} .ln-card{stroke:#161B22;} .ic-card{stroke:#161B22;} .ah-card{fill:#161B22;} .fill-card_line{fill:#30363D;} .st-card_line{stroke:#30363D;} .c-card_line{fill:#30363D;} .ln-card_line{stroke:#30363D;} .ic-card_line{stroke:#30363D;} .ah-card_line{fill:#30363D;} .fill-chip{fill:#0D1117;} .st-chip{stroke:#0D1117;} .c-chip{fill:#0D1117;} .ln-chip{stroke:#0D1117;} .ic-chip{stroke:#0D1117;} .ah-chip{fill:#0D1117;} .fill-chip_line{fill:#30363D;} .st-chip_line{stroke:#30363D;} .c-chip_line{fill:#30363D;} .ln-chip_line{stroke:#30363D;} .ic-chip_line{stroke:#30363D;} .ah-chip_line{fill:#30363D;} .fill-host{fill:#11161D;} .st-host{stroke:#11161D;} .c-host{fill:#11161D;} .ln-host{stroke:#11161D;} .ic-host{stroke:#11161D;} .ah-host{fill:#11161D;} .fill-host_line{fill:#30363D;} .st-host_line{stroke:#30363D;} .c-host_line{fill:#30363D;} .ln-host_line{stroke:#30363D;} .ic-host_line{stroke:#30363D;} .ah-host_line{fill:#30363D;} .fill-host_ink{fill:#A0AAB6;} .st-host_ink{stroke:#A0AAB6;} .c-host_ink{fill:#A0AAB6;} .ln-host_ink{stroke:#A0AAB6;} .ic-host_ink{stroke:#A0AAB6;} .ah-host_ink{fill:#A0AAB6;} .fill-svc{fill:#17132B;} .st-svc{stroke:#17132B;} .c-svc{fill:#17132B;} .ln-svc{stroke:#17132B;} .ic-svc{stroke:#17132B;} .ah-svc{fill:#17132B;} .fill-svc_line{fill:#5B4BB7;} .st-svc_line{stroke:#5B4BB7;} .c-svc_line{fill:#5B4BB7;} .ln-svc_line{stroke:#5B4BB7;} .ic-svc_line{stroke:#5B4BB7;} .ah-svc_line{fill:#5B4BB7;} .fill-svc_ink{fill:#C4B5FD;} .st-svc_ink{stroke:#C4B5FD;} .c-svc_ink{fill:#C4B5FD;} .ln-svc_ink{stroke:#C4B5FD;} .ic-svc_ink{stroke:#C4B5FD;} .ah-svc_ink{fill:#C4B5FD;} .fill-goo{fill:#0C1A2E;} .st-goo{stroke:#0C1A2E;} .c-goo{fill:#0C1A2E;} .ln-goo{stroke:#0C1A2E;} .ic-goo{stroke:#0C1A2E;} .ah-goo{fill:#0C1A2E;} .fill-goo_line{fill:#1F4FA8;} .st-goo_line{stroke:#1F4FA8;} .c-goo_line{fill:#1F4FA8;} .ln-goo_line{stroke:#1F4FA8;} .ic-goo_line{stroke:#1F4FA8;} .ah-goo_line{fill:#1F4FA8;} .fill-goo_ink{fill:#93C5FD;} .st-goo_ink{stroke:#93C5FD;} .c-goo_ink{fill:#93C5FD;} .ln-goo_ink{stroke:#93C5FD;} .ic-goo_ink{stroke:#93C5FD;} .ah-goo_ink{fill:#93C5FD;} .fill-req{fill:#A78BFA;} .st-req{stroke:#A78BFA;} .c-req{fill:#A78BFA;} .ln-req{stroke:#A78BFA;} .ic-req{stroke:#A78BFA;} .ah-req{fill:#A78BFA;} .fill-api{fill:#60A5FA;} .st-api{stroke:#60A5FA;} .c-api{fill:#60A5FA;} .ln-api{stroke:#60A5FA;} .ic-api{stroke:#60A5FA;} .ah-api{fill:#60A5FA;} .fill-mgmt{fill:#8B949E;} .st-mgmt{stroke:#8B949E;} .c-mgmt{fill:#8B949E;} .ln-mgmt{stroke:#8B949E;} .ic-mgmt{stroke:#8B949E;} .ah-mgmt{fill:#8B949E;} .fill-trust{fill:#F0B429;} .st-trust{stroke:#F0B429;} .c-trust{fill:#F0B429;} .ln-trust{stroke:#F0B429;} .ic-trust{stroke:#F0B429;} .ah-trust{fill:#F0B429;} .fill-ok{fill:#3FB950;} .st-ok{stroke:#3FB950;} .c-ok{fill:#3FB950;} .ln-ok{stroke:#3FB950;} .ic-ok{stroke:#3FB950;} .ah-ok{fill:#3FB950;} .fill-ok_bg{fill:#0F2418;} .st-ok_bg{stroke:#0F2418;} .c-ok_bg{fill:#0F2418;} .ln-ok_bg{stroke:#0F2418;} .ic-ok_bg{stroke:#0F2418;} .ah-ok_bg{fill:#0F2418;} .fill-err{fill:#F85149;} .st-err{stroke:#F85149;} .c-err{fill:#F85149;} .ln-err{stroke:#F85149;} .ic-err{stroke:#F85149;} .ah-err{fill:#F85149;} .fill-err_bg{fill:#2A1213;} .st-err_bg{stroke:#2A1213;} .c-err_bg{fill:#2A1213;} .ln-err_bg{stroke:#2A1213;} .ic-err_bg{stroke:#2A1213;} .ah-err_bg{fill:#2A1213;} .fill-warn{fill:#F0883E;} .st-warn{stroke:#F0883E;} .c-warn{fill:#F0883E;} .ln-warn{stroke:#F0883E;} .ic-warn{stroke:#F0883E;} .ah-warn{fill:#F0883E;} .fill-warn_bg{fill:#2A1A0E;} .st-warn_bg{stroke:#2A1A0E;} .c-warn_bg{fill:#2A1A0E;} .ln-warn_bg{stroke:#2A1A0E;} .ic-warn_bg{stroke:#2A1A0E;} .ah-warn_bg{fill:#2A1A0E;} .fill-dec{fill:#F0B429;} .st-dec{stroke:#F0B429;} .c-dec{fill:#F0B429;} .ln-dec{stroke:#F0B429;} .ic-dec{stroke:#F0B429;} .ah-dec{fill:#F0B429;} .fill-dec_bg{fill:#231C0B;} .st-dec_bg{stroke:#231C0B;} .c-dec_bg{fill:#231C0B;} .ln-dec_bg{stroke:#231C0B;} .ic-dec_bg{stroke:#231C0B;} .ah-dec_bg{fill:#231C0B;} .fill-loop_bg{fill:#17132B;} .st-loop_bg{stroke:#17132B;} .c-loop_bg{fill:#17132B;} .ln-loop_bg{stroke:#17132B;} .ic-loop_bg{stroke:#17132B;} .ah-loop_bg{fill:#17132B;} .fill-note{fill:#231C0B;} .st-note{stroke:#231C0B;} .c-note{fill:#231C0B;} .ln-note{stroke:#231C0B;} .ic-note{stroke:#231C0B;} .ah-note{fill:#231C0B;} .fill-note_line{fill:#7D5E12;} .st-note_line{stroke:#7D5E12;} .c-note_line{fill:#7D5E12;} .ln-note_line{stroke:#7D5E12;} .ic-note_line{stroke:#7D5E12;} .ah-note_line{fill:#7D5E12;} .fill-shadow{fill:#000000;} .st-shadow{stroke:#000000;} .c-shadow{fill:#000000;} .ln-shadow{stroke:#000000;} .ic-shadow{stroke:#000000;} .ah-shadow{fill:#000000;} .fill-g1{fill:#4285F4;} .st-g1{stroke:#4285F4;} .c-g1{fill:#4285F4;} .ln-g1{stroke:#4285F4;} .ic-g1{stroke:#4285F4;} .ah-g1{fill:#4285F4;} .fill-g2{fill:#6D28D9;} .st-g2{stroke:#6D28D9;} .c-g2{fill:#6D28D9;} .ln-g2{stroke:#6D28D9;} .ic-g2{stroke:#6D28D9;} .ah-g2{fill:#6D28D9;} .fill-sec1{fill:#11161D;} .st-sec1{stroke:#11161D;} .c-sec1{fill:#11161D;} .ln-sec1{stroke:#11161D;} .ic-sec1{stroke:#11161D;} .ah-sec1{fill:#11161D;} .fill-sec2{fill:#17132B;} .st-sec2{stroke:#17132B;} .c-sec2{fill:#17132B;} .ln-sec2{stroke:#17132B;} .ic-sec2{stroke:#17132B;} .ah-sec2{fill:#17132B;}</style>
+<rect x="0.5" y="0.5" width="999" height="1127" rx="20" class="fill-bg st-frame"/>
+<rect x="36" y="28" width="34" height="34" rx="9" fill="url(#logo)"/>
+<g transform="translate(36,28) scale(0.1328)" fill="none" stroke="#fff" stroke-width="17" stroke-linecap="round"><path d="M66.9 117.2 A62 62 0 0 1 175.5 88.2"/><path d="M189.1 138.8 A62 62 0 0 1 80.5 167.8"/></g>
+<g transform="translate(36,28) scale(0.1328)" fill="#fff"><polygon points="188.4,103.5 186.5,76.3 162,96.9"/><polygon points="67.6,152.5 69.5,179.7 94,159.1"/><path d="M128 100 C130.6 117.6 138.4 125.4 156 128 C138.4 130.6 130.6 138.4 128 156 C125.4 138.4 117.6 130.6 100 128 C117.6 125.4 125.4 117.6 128 100 Z"/></g>
+<text x="84" y="52" font-size="22" class="t" font-weight="700">agy-rotate 系统架构</text>
+<text x="84" y="76" font-size="13.5" class="m">agy 发往 Google Cloud Code 的请求，在本机代理里换上付费 Pro 账号池的令牌</text>
+<path d="M872.0,30 L904.0,30" fill="none" class="ln-req" stroke-width="2" marker-end="url(#ah-req)"/>
+<text x="916.0" y="34" font-size="12" class="m">请求链路</text>
+<path d="M854.96,49 L886.96,49" fill="none" class="ln-api" stroke-width="2" marker-end="url(#ah-api)"/>
+<text x="898.96" y="53" font-size="12" class="m">调用 Google</text>
+<path d="M860.0,68 L892.0,68" fill="none" class="ln-mgmt" stroke-width="2" marker-end="url(#ah-mgmt)"/>
+<text x="904.0" y="72" font-size="12" class="m">管理与后台</text>
+<path d="M860.0,87 L892.0,87" fill="none" class="ln-trust" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#ah-trust)"/>
+<text x="904.0" y="91" font-size="12" class="m">信任与挂载</text>
+<rect x="24" y="108" width="952" height="252" rx="18" class="fill-host st-host_line"/>
+<rect x="40" y="95" width="162.62650000000002" height="26" rx="13" class="fill-host st-host_line"/>
+<g transform="translate(50,100) scale(0.8)" class="ic-host_ink" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="13" height="9" rx="1.5"/><path d="M1.5 16h17"/></g>
+<text x="72" y="113" font-size="13.5" class="c-host_ink" font-weight="700">你的电脑 · macOS</text>
+<rect x="44" y="140" width="116" height="62" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(58,154) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="3" width="17" height="14" rx="2.5"/><path d="M5 8l3 2.5-3 2.5M10 13h4.5"/></g>
+<text x="86" y="169" font-size="15" class="t" font-weight="700">终端</text>
+<text x="86" y="189" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">agy</text>
+<rect x="44" y="218" width="116" height="62" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(58,232) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="3" width="17" height="14" rx="2.5"/><path d="M1.5 7h17M5 10.5h6M5 13.5h9"/></g>
+<text x="86" y="247" font-size="15" class="t" font-weight="700">编辑器</text>
+<text x="86" y="267" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">agy acp</text>
+<rect x="184" y="140" width="252" height="140" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(198,154) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2h7l4 4v12H5z"/><path d="M12 2v4h4M8 11l-1.8 1.8L8 14.6M11 11l1.8 1.8L11 14.6"/></g>
+<text x="226" y="169" font-size="15" class="t" font-weight="700">包装脚本</text>
+<text x="226" y="189" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">~/.local/bin/agy</text>
+<text x="200" y="215" font-size="12" class="m">· 先探测代理 /healthz（1 秒）</text>
+<text x="200.0" y="233" font-size="12" xml:space="preserve"><tspan class="m">· 终端：设置 </tspan><tspan class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">HTTPS_PROXY</tspan></text>
+<text x="200.0" y="251" font-size="12" xml:space="preserve"><tspan class="m">· ACP：加 </tspan><tspan class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">--cloud_code_endpoint</tspan></text>
+<text x="200" y="269" font-size="12" class="m">· 离线或 BYPASS：运行原版 agy</text>
+<rect x="460" y="140" width="228" height="92" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(474,154) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3"/><path d="M10 1.8v2.4M10 15.8v2.4M1.8 10h2.4M15.8 10h2.4M4.2 4.2l1.7 1.7M14.1 14.1l1.7 1.7M4.2 15.8l1.7-1.7M14.1 5.9l1.7-1.7"/></g>
+<text x="502" y="169" font-size="15" class="t" font-weight="700">agy 进程（原版）</text>
+<text x="502" y="189" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">/opt/homebrew/bin/agy</text>
+<text x="476" y="216" font-size="12" class="m">请求带着 agy 自己登录的令牌</text>
+<rect x="184" y="296" width="236" height="56" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(198,310) scale(1.0)" class="ic-trust" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="13.5" r="3.5"/><path d="M9 11l8-8M14 6l2.5 2.5M12 8l2 2"/></g>
+<text x="226" y="325" font-size="13.5" class="t" font-weight="700">macOS 钥匙串：信任本地 CA</text>
+<rect x="712" y="140" width="248" height="136" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(726,154) scale(1.0)" class="ic-trust" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5A1.5 1.5 0 013.5 4h4l2 2h7A1.5 1.5 0 0118 7.5v8a1.5 1.5 0 01-1.5 1.5h-13A1.5 1.5 0 012 15.5z"/></g>
+<text x="754" y="169" font-size="15" class="t" font-weight="700">部署目录</text>
+<text x="754" y="189" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">~/.config/agy-rotate-docker</text>
+<text x="728.0" y="215" font-size="11.5" xml:space="preserve"><tspan class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">compose.yaml · .env</tspan><tspan class="m">（0600）</tspan></text>
+<text x="728.0" y="233" font-size="11.5" xml:space="preserve"><tspan class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">data/agy-rotate.db</tspan><tspan class="m">（0600）</tspan></text>
+<text x="728.0" y="251" font-size="11.5" xml:space="preserve"><tspan class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">data/ca.pem · ca.key</tspan><tspan class="m">：挂载为 /data</tspan></text>
+<rect x="712" y="292" width="116" height="56" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(726,306) scale(1.0)" class="ic-mgmt" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="3" width="17" height="14" rx="2.5"/><path d="M1.5 7h17"/><circle cx="4.5" cy="5" r=".6"/><circle cx="6.8" cy="5" r=".6"/></g>
+<text x="754" y="321" font-size="15" class="t" font-weight="700">浏览器</text>
+<rect x="844" y="292" width="116" height="56" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(858,306) scale(1.0)" class="ic-mgmt" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5l4 5-4 5M9 15h8"/></g>
+<text x="886" y="321" font-size="15" class="t" font-weight="700">命令行</text>
+<path d="M160,171 L184,171" fill="none" class="ln-req" stroke-width="1.8" marker-end="url(#ah-req)"/>
+<path d="M160,249 L166.0,249 Q172,249 172,243.0 L172,206.0 Q172,200 178.0,200 L184,200" fill="none" class="ln-req" stroke-width="1.8" marker-end="url(#ah-req)"/>
+<path d="M436,186 L460,186" fill="none" class="ln-req" stroke-width="1.8" marker-end="url(#ah-req)"/>
+<path d="M420,324 L473,324 Q482,324 482,315 L482,232" fill="none" class="ln-trust" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ah-trust)"/>
+<rect x="435.5" y="285.5" width="93.0" height="21.0" rx="10.5" class="fill-card st-trust" stroke-width="1"/>
+<text x="482" y="300.0" font-size="11" class="c-trust" font-weight="500" text-anchor="middle">校验中间人证书</text>
+<rect x="24" y="412" width="952" height="456" rx="18" class="fill-svc st-svc_line" stroke-dasharray="6 5"/>
+<rect x="40" y="399" width="281.68570000000005" height="26" rx="13" class="fill-svc st-svc_line"/>
+<g transform="translate(50,404) scale(0.8)" class="ic-svc_ink" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2l7.5 4v8L10 18l-7.5-4V6z"/><path d="M2.5 6L10 10l7.5-4M10 10v8"/></g>
+<text x="72" y="417" font-size="13.5" class="c-svc_ink" font-weight="700">agy-rotate 容器 · Docker Compose</text>
+<rect x="44" y="448" width="600" height="400" rx="14" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(60,462) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h11l-3-3M18 14H7l3 3"/></g>
+<text x="88.0" y="478" font-size="15" xml:space="preserve"><tspan class="t" font-weight="700">代理  </tspan><tspan class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">internal/proxy</tspan></text>
+<text x="628" y="478" font-size="12.5" class="c-req" font-weight="600" text-anchor="end" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">127.0.0.1:18121</text>
+<rect x="384" y="504" width="120" height="54" rx="10" class="fill-chip st-chip_line"/>
+<text x="444.0" y="526" font-size="13" class="t" font-weight="700" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">CONNECT</text>
+<text x="444.0" y="546" font-size="11.5" class="m" text-anchor="middle">终端模式</text>
+<rect x="520" y="504" width="108" height="54" rx="10" class="fill-chip st-chip_line"/>
+<text x="574.0" y="526" font-size="13" class="t" font-weight="700" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">HTTP</text>
+<text x="574.0" y="546" font-size="11.5" class="m" text-anchor="middle">ACP endpoint</text>
+<path d="M552,232 L552,375 Q552,384 543,384 L453,384 Q444,384 444,393 L444,504" fill="none" class="ln-req" stroke-width="2" marker-end="url(#ah-req)"/>
+<path d="M652,232 L652,387 Q652,396 643,396 L583,396 Q574,396 574,405 L574,504" fill="none" class="ln-req" stroke-width="2" marker-end="url(#ah-req)"/>
+<rect x="354.1" y="373.2" width="91.9" height="21.5" rx="10.8" class="fill-card st-req" stroke-width="1"/>
+<text x="400" y="388.1" font-size="11.5" class="c-req" font-weight="500" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">HTTPS_PROXY</text>
+<rect x="496.7" y="429.5" width="154.6" height="21.0" rx="10.5" class="fill-card st-req" stroke-width="1"/>
+<text x="574" y="444.0" font-size="11" class="c-req" font-weight="500" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">--cloud_code_endpoint</text>
+<rect x="60" y="504" width="200" height="54" rx="10" class="fill-chip st-chip_line"/>
+<text x="76" y="526" font-size="13.5" class="t" font-weight="700">TCP 隧道</text>
+<text x="76" y="546" font-size="11.5" class="m">其他域名，原样转发、不解开</text>
+<path d="M384,531 L260,531" fill="none" class="ln-req" stroke-width="1.8" marker-end="url(#ah-req)"/>
+<rect x="292.0" y="520.5" width="60.0" height="21.0" rx="10.5" class="fill-card st-req" stroke-width="1"/>
+<text x="322" y="535.0" font-size="11" class="c-req" font-weight="500" text-anchor="middle">其他域名</text>
+<rect x="384" y="584" width="160" height="60" rx="10" class="fill-chip st-chip_line"/>
+<text x="398" y="607" font-size="13.5" class="t" font-weight="700">TLS 中间人</text>
+<text x="398" y="628" font-size="11.5" class="m">只解开 cloudcode-pa</text>
+<path d="M444,558 L444,584" fill="none" class="ln-req" stroke-width="1.8" marker-end="url(#ah-req)"/>
+<rect x="120" y="584" width="228" height="60" rx="10" class="fill-chip st-chip_line"/>
+<g transform="translate(132,595) scale(0.9)" class="ic-trust" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="9" width="12" height="9" rx="2"/><path d="M7 9V6.5a3 3 0 016 0V9"/></g>
+<text x="158" y="607" font-size="13.5" class="t" font-weight="700">本地 CA</text>
+<text x="158" y="628" font-size="11.5" class="m">ECDSA P-256 · 名称约束</text>
+<path d="M348,614 L384,614" fill="none" class="ln-trust" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ah-trust)"/>
+<rect x="384" y="668" width="244" height="164" rx="10" class="fill-chip st-chip_line"/>
+<text x="398" y="692" font-size="13.5" class="t" font-weight="700">转发器</text>
+<text x="398" y="716" font-size="12" class="m">① 读出 method、model</text>
+<text x="398" y="735" font-size="12" class="m">② 对话请求按模型分组</text>
+<text x="398" y="754" font-size="12" class="m">③ 向账号池选号、取令牌</text>
+<text x="398" y="773" font-size="12" class="m">④ 换 Authorization、project</text>
+<text x="398" y="792" font-size="12" class="m">⑤ 出错换号重发，最多 12 轮</text>
+<text x="398" y="811" font-size="12" class="m">⑥ 响应原样流式返回</text>
+<path d="M444,644 L444,668" fill="none" class="ln-req" stroke-width="1.8" marker-end="url(#ah-req)"/>
+<path d="M574,558 L574,668" fill="none" class="ln-req" stroke-width="1.8" marker-end="url(#ah-req)"/>
+<rect x="120" y="668" width="228" height="164" rx="10" class="fill-note st-note_line"/>
+<text x="134" y="692" font-size="13.5" class="t" font-weight="700">改写规则</text>
+<text x="134.0" y="718" font-size="11.5" xml:space="preserve"><tspan class="t" font-weight="600" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">Authorization</tspan><tspan class="m"> → 池里账号的令牌</tspan></text>
+<text x="134.0" y="740" font-size="11.5" xml:space="preserve"><tspan class="t" font-weight="600" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">project</tspan><tspan class="m"> → 所选账号的 project</tspan></text>
+<text x="134.0" y="762" font-size="11.5" xml:space="preserve"><tspan class="t" font-weight="600">对话内容、模型名</tspan><tspan class="m"> → 原样</tspan></text>
+<text x="134.0" y="784" font-size="11.5" xml:space="preserve"><tspan class="t" font-weight="600" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">User-Agent</tspan><tspan class="m"> 等请求头 → 原样</tspan></text>
+<text x="134.0" y="806" font-size="11.5" xml:space="preserve"><tspan class="t" font-weight="600">Google 的响应</tspan><tspan class="m"> → 原样流式返回</tspan></text>
+<rect x="680" y="448" width="276" height="148" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(694,462) scale(1.0)" class="ic-mgmt" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="16" height="16" rx="2.5"/><path d="M6 14V10M10 14V6M14 14v-5"/></g>
+<text x="722" y="477" font-size="15" class="t" font-weight="700">看板与 API</text>
+<text x="722" y="497" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">127.0.0.1:18120 · internal/web</text>
+<text x="696" y="524" font-size="12" class="m">· 看板页面、JSON API</text>
+<text x="696" y="543" font-size="12" class="m">· 浏览器授权添加账号（PKCE）</text>
+<text x="696" y="562" font-size="12" class="m">· 添加、导入时只收付费 Pro</text>
+<text x="696.0" y="581" font-size="12" xml:space="preserve"><tspan class="m">· Host 校验 · </tspan><tspan class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">X-Agy-Rotate</tspan><tspan class="m"> 请求头</tspan></text>
+<rect x="680" y="628" width="276" height="220" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(694,642) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="14" height="4" rx="1.5"/><rect x="3" y="8.5" width="14" height="4" rx="1.5"/><rect x="3" y="14" width="14" height="4" rx="1.5"/></g>
+<text x="722" y="657" font-size="15" class="t" font-weight="700">账号池</text>
+<text x="722" y="677" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">internal/pool</text>
+<text x="696" y="704" font-size="12" class="m">· 两组各一个当前号，阈值 10%</text>
+<text x="696" y="723" font-size="12" class="m">· 429：该组冷却到恢复时间</text>
+<text x="696" y="742" font-size="12" class="m">· 令牌剩余不到 5 分钟就刷新</text>
+<text x="696" y="761" font-size="12" class="m">· 额度：30 分钟轮询，用后 1 分钟</text>
+<text x="696" y="780" font-size="12" class="m">· 需验证、出错：6 小时复查</text>
+<text x="696.0" y="799" font-size="12" xml:space="preserve"><tspan class="m">· SQLite：</tspan><tspan class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">/data/agy-rotate.db</tspan></text>
+<text x="696" y="818" font-size="12" class="m">· 事件、请求记录 → 看板</text>
+<path d="M770,348 L770,448" fill="none" class="ln-mgmt" stroke-width="1.8" marker-end="url(#ah-mgmt)"/>
+<path d="M902,348 L902,448" fill="none" class="ln-mgmt" stroke-width="1.8" marker-end="url(#ah-mgmt)"/>
+<rect x="778.5" y="401.5" width="115.0" height="21.0" rx="10.5" class="fill-card st-mgmt" stroke-width="1"/>
+<text x="836" y="416.0" font-size="11" class="c-mgmt" font-weight="500" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">127.0.0.1:18120</text>
+<path d="M818,596 L818,628" fill="none" class="ln-mgmt" stroke-width="1.8" marker-end="url(#ah-mgmt)" marker-start="url(#ah-mgmt)"/>
+<path d="M628,750 L680,750" fill="none" class="ln-req" stroke-width="1.8" marker-end="url(#ah-req)" marker-start="url(#ah-req)"/>
+<rect x="635.0" y="715.5" width="38.0" height="21.0" rx="10.5" class="fill-card st-req" stroke-width="1"/>
+<text x="654" y="730.0" font-size="11" class="c-req" font-weight="500" text-anchor="middle">选号</text>
+<path d="M960,200 L964.0,200 Q968,200 968,204.0 L968,694.0 Q968,700 962.0,700 L956,700" fill="none" class="ln-trust" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ah-trust)"/>
+<rect x="24" y="908" width="952" height="196" rx="18" class="fill-goo st-goo_line"/>
+<rect x="324" y="895" width="90.6472" height="26" rx="13" class="fill-goo st-goo_line"/>
+<g transform="translate(334,900) scale(0.8)" class="ic-goo_ink" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16h9a3.5 3.5 0 00.4-7A5 5 0 005.6 8.4 3.8 3.8 0 006 16z"/></g>
+<text x="356" y="913" font-size="13.5" class="c-goo_ink" font-weight="700">Google</text>
+<rect x="44" y="944" width="252" height="142" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(58,958) scale(1.0)" class="ic-api" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="8"/><path d="M2 10h16M10 2c2.3 2.2 3.4 4.9 3.4 8s-1.1 5.8-3.4 8c-2.3-2.2-3.4-4.9-3.4-8S7.7 4.2 10 2z"/></g>
+<text x="86" y="973" font-size="15" class="t" font-weight="700">其他 Google 服务</text>
+<text x="86" y="993" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">aicode.googleapis.com …</text>
+<text x="60" y="1020" font-size="12" class="m">agy 自己的令牌，原样转发</text>
+<text x="60" y="1039" font-size="12" class="m">例如登录、配置拉取</text>
+<rect x="318" y="944" width="386" height="142" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(332,958) scale(1.0)" class="ic-api" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16h9a3.5 3.5 0 00.4-7A5 5 0 005.6 8.4 3.8 3.8 0 006 16z"/></g>
+<text x="360" y="973" font-size="15" class="t" font-weight="700">Google Cloud Code</text>
+<text x="360" y="993" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">daily-cloudcode-pa.googleapis.com</text>
+<text x="332" y="1018" font-size="11.5" class="t" font-weight="500" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">streamGenerateContent</text>
+<text x="526" y="1018" font-size="12" class="m">对话（流式）</text>
+<text x="332" y="1037" font-size="11.5" class="t" font-weight="500" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">loadCodeAssist</text>
+<text x="526" y="1037" font-size="12" class="m">账号与订阅档位</text>
+<text x="332" y="1056" font-size="11.5" class="t" font-weight="500" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">fetchAvailableModels</text>
+<text x="526" y="1056" font-size="12" class="m">模型目录</text>
+<text x="332" y="1075" font-size="11.5" class="t" font-weight="500" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">retrieveUserQuotaSummary</text>
+<text x="526" y="1075" font-size="12" class="m">两组额度</text>
+<rect x="724" y="944" width="232" height="142" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(738,958) scale(1.0)" class="ic-api" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2l7 3v5c0 4.2-2.9 7-7 8-4.1-1-7-3.8-7-8V5z"/><path d="M7 10l2.2 2.2L13.5 8"/></g>
+<text x="766" y="973" font-size="15" class="t" font-weight="700">Google OAuth</text>
+<text x="766" y="993" font-size="12" class="m" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">oauth2.googleapis.com</text>
+<text x="740" y="1020" font-size="12" class="m">refresh_token 换 access token</text>
+<text x="740" y="1039" font-size="12" class="m">添加账号时用授权码换令牌</text>
+<path d="M100,558 L100,944" fill="none" class="ln-req" stroke-width="2" marker-end="url(#ah-req)"/>
+<rect x="70.0" y="877.5" width="60.0" height="21.0" rx="10.5" class="fill-card st-req" stroke-width="1"/>
+<text x="100" y="892.0" font-size="11" class="c-req" font-weight="500" text-anchor="middle">原样转发</text>
+<path d="M506,832 L506,944" fill="none" class="ln-api" stroke-width="2" marker-end="url(#ah-api)"/>
+<rect x="435.5" y="877.5" width="141.0" height="21.0" rx="10.5" class="fill-card st-api" stroke-width="1"/>
+<text x="506" y="892.0" font-size="11" class="c-api" font-weight="500" text-anchor="middle">Bearer：池里账号的令牌</text>
+<path d="M700,848 L700,944" fill="none" class="ln-api" stroke-width="1.8" marker-end="url(#ah-api)"/>
+<rect x="653.5" y="877.5" width="93.0" height="21.0" rx="10.5" class="fill-card st-api" stroke-width="1"/>
+<text x="700" y="892.0" font-size="11" class="c-api" font-weight="500" text-anchor="middle">订阅、额度查询</text>
+<path d="M880,848 L880,944" fill="none" class="ln-api" stroke-width="1.8" marker-end="url(#ah-api)"/>
+<rect x="850.0" y="877.5" width="60.0" height="21.0" rx="10.5" class="fill-card st-api" stroke-width="1"/>
+<text x="880" y="892.0" font-size="11" class="c-api" font-weight="500" text-anchor="middle">刷新令牌</text>
+</svg>
