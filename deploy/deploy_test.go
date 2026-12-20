@@ -92,12 +92,19 @@ func TestShim(t *testing.T) {
 	}
 }
 
-func TestShimQuotesPaths(t *testing.T) {
-	out, err := Shim(ShimParams{RealAgy: "/tmp/it's/agy", ProxyAddr: "127.0.0.1:1", TerminalMode: "proxy"})
+func TestShimQuotesPathsAndParsesBack(t *testing.T) {
+	want := ShimParams{RealAgy: "/tmp/it's/a'g'y", ProxyAddr: "127.0.0.1:1", TerminalMode: "proxy"}
+	out, err := Shim(want)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, `REAL_AGY='/tmp/it'\''s/agy'`) {
+	if !strings.Contains(out, `REAL_AGY='/tmp/it'\''s/a'\''g'\''y'`) {
 		t.Fatalf("路径没有正确转义:\n%s", out)
+	}
+	if got, ok := ParseShim([]byte(out)); !ok || got != want {
+		t.Fatalf("ParseShim = %+v, %v; want %+v", got, ok, want)
+	}
+	if _, ok := ParseShim([]byte("#!/bin/sh\nREAL_AGY=/x\n")); ok {
+		t.Fatal("没有标记的脚本不应识别为本工具生成")
 	}
 }

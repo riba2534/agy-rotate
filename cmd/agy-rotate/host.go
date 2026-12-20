@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,7 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -177,14 +178,9 @@ func readEnvFile(path string) map[string]string {
 }
 
 func writeEnvFile(path string, env map[string]string) error {
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	var b strings.Builder
 	b.WriteString("# 由 agy-rotate setup 生成，含 client secret，权限 0600\n")
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(env)) {
 		fmt.Fprintf(&b, "%s=%s\n", k, env[k])
 	}
 	return fsutil.WriteFile(path, []byte(b.String()), 0o600)
@@ -347,12 +343,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 	if err := apiCall(ctx, http.MethodGet, "/api/state", nil, &st); err != nil {
 		return err
 	}
-	active := 0
-	for _, a := range st.Accounts {
-		if a.Enabled && a.Status == model.StatusActive {
-			active++
-		}
-	}
+	active := countActive(st.Accounts)
 	fmt.Printf("可用 %d / 共 %d，换号阈值 %.0f%%\n", active, len(st.Accounts), st.Threshold*100)
 	for _, g := range model.Groups {
 		cur := st.Current[g]
@@ -385,6 +376,17 @@ func cmdStatus(ctx context.Context, args []string) error {
 		fmt.Printf("\n另有 %d 个不可用账号，加 --all 查看\n", hidden)
 	}
 	return nil
+}
+
+// countActive 统计启用且状态可用的账号数。
+func countActive(accs []model.AccountView) int {
+	n := 0
+	for _, a := range accs {
+		if a.Enabled && a.Status == model.StatusActive {
+			n++
+		}
+	}
+	return n
 }
 
 func bucketText(q *model.Quota, g model.Group, window string) string {
@@ -515,9 +517,8 @@ func checkCATrust(ctx context.Context, proxy string) error {
 		return fmt.Errorf("连接代理 %s：%w", proxy, err)
 	}
 	defer conn.Close()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	}
+	dl, _ := ctx.Deadline()
+	_ = conn.SetDeadline(dl)
 	fmt.Fprintf(conn, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host)
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
@@ -528,10 +529,7 @@ func checkCATrust(ctx context.Context, proxy string) error {
 		return fmt.Errorf("代理 CONNECT 返回 HTTP %d", resp.StatusCode)
 	}
 	tc := tls.Client(conn, &tls.Config{ServerName: host, NextProtos: []string{"http/1.1"}})
-	if err := tc.HandshakeContext(ctx); err != nil {
-		return err
-	}
-	return nil
+	return tc.HandshakeContext(ctx)
 }
 
 // ---------------------------------------------------------------- shim
@@ -604,32 +602,25 @@ func installShim(ctx context.Context, path, real string, force bool) error {
 // refreshShimMode 在 CA 信任状态变化后重写已安装的包装脚本。
 func refreshShimMode(ctx context.Context) error {
 	path := filepath.Join(shimDir(), "agy")
-	if !isOurShim(path) {
+	sp, ok := readShim(path)
+	if !ok || sp.RealAgy == "" {
 		return nil
 	}
-	real := shimRealAgy(path)
-	if real == "" {
-		return nil
+	return installShim(ctx, path, sp.RealAgy, false)
+}
+
+// readShim 读取本工具生成的包装脚本；文件不存在或不是本工具生成的时 ok 为 false。
+func readShim(path string) (deploy.ShimParams, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return deploy.ShimParams{}, false
 	}
-	return installShim(ctx, path, real, false)
+	return deploy.ParseShim(b)
 }
 
 func isOurShim(path string) bool {
-	b, err := os.ReadFile(path)
-	return err == nil && bytes.Contains(b, []byte(deploy.ShimMarker))
-}
-
-func shimRealAgy(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if v, ok := strings.CutPrefix(line, "REAL_AGY="); ok {
-			return strings.Trim(v, "'")
-		}
-	}
-	return ""
+	_, ok := readShim(path)
+	return ok
 }
 
 // findRealAgy 在 PATH 里找原版 agy，跳过包装脚本所在目录和本工具生成的脚本。
@@ -664,19 +655,13 @@ func cmdDoctor(ctx context.Context, _ []string) error {
 	err := apiCall(ctx, http.MethodGet, "/healthz", nil, nil)
 	check("看板", err, serverURL())
 
-	_, err = probeProxyHealth(ctx)
-	check("代理", err, proxyAddr())
+	check("代理", probeProxyHealth(ctx), proxyAddr())
 
 	var st model.State
 	if err := apiCall(ctx, http.MethodGet, "/api/state", nil, &st); err != nil {
 		check("账号", err, "")
 	} else {
-		active := 0
-		for _, a := range st.Accounts {
-			if a.Enabled && a.Status == model.StatusActive {
-				active++
-			}
-		}
+		active := countActive(st.Accounts)
 		var e error
 		if active == 0 {
 			e = fmt.Errorf("共 %d 个账号，没有可用的", len(st.Accounts))
@@ -692,23 +677,20 @@ func cmdDoctor(ctx context.Context, _ []string) error {
 	}
 
 	shim := filepath.Join(shimDir(), "agy")
+	sp, installed := readShim(shim)
 	resolved, lerr := exec.LookPath("agy")
 	switch {
-	case !isOurShim(shim):
+	case !installed:
 		fmt.Printf("[提示] 包装脚本：未安装（agy-rotate shim install）\n")
 	case lerr != nil || resolved != shim:
 		failed++
 		fmt.Printf("[失败] 包装脚本：已安装在 %s，但 PATH 里的 agy 解析到 %q\n", shim, resolved)
 	default:
-		mode := "未知"
-		if b, err := os.ReadFile(shim); err == nil {
-			if bytes.Contains(b, []byte("TERMINAL_MODE='proxy'")) {
-				mode = "终端模式和 ACP 模式都走代理"
-			} else {
-				mode = "只有 ACP 模式走代理"
-			}
+		mode := "只有 ACP 模式走代理"
+		if sp.TerminalMode == "proxy" {
+			mode = "终端模式和 ACP 模式都走代理"
 		}
-		fmt.Printf("[正常] 包装脚本：%s（原版 %s，%s）\n", shim, shimRealAgy(shim), mode)
+		fmt.Printf("[正常] 包装脚本：%s（原版 %s，%s）\n", shim, sp.RealAgy, mode)
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d 项检查失败", failed)
@@ -716,16 +698,15 @@ func cmdDoctor(ctx context.Context, _ []string) error {
 	return nil
 }
 
-func probeProxyHealth(ctx context.Context) (string, error) {
+func probeProxyHealth(ctx context.Context) error {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+proxyAddr()+"/healthz", nil)
 	resp, err := localHTTP.Do(req)
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return string(b), nil
+	return nil
 }
