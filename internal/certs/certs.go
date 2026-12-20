@@ -32,6 +32,11 @@ const DailyHost = "daily-cloudcode-pa.googleapis.com"
 // MITMHosts 是代理做 TLS 中间人的主机，也是 CA 名称约束允许的全部域名。
 var MITMHosts = []string{DailyHost, "cloudcode-pa.googleapis.com"}
 
+// TunnelHosts 是远程客户端需要经中心转发、但不能做 TLS 中间人的主机。
+// agy 会访问 www.googleapis.com 做登录态和资格检查。把它作为原始 TLS
+// 隧道转发，保留上游证书和客户端登录令牌，避免依赖每台机器的出网节点。
+var TunnelHosts = []string{"www.googleapis.com"}
+
 // CommonName 是本地 CA 证书的名称，宿主机按它在钥匙串里查找、清理旧 CA。
 const CommonName = "agy-rotate local CA"
 

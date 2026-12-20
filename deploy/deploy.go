@@ -4,6 +4,7 @@ package deploy
 import (
 	"bytes"
 	_ "embed"
+	"strconv"
 	"strings"
 	"text/template"
 )
@@ -16,17 +17,26 @@ var shimTmpl string
 
 // ComposeParams 是 compose.yaml 模板参数。
 type ComposeParams struct {
-	Image     string // 例如 agy-rotate:local
-	WebPort   int    // 看板端口，宿主和容器相同
-	ProxyPort int    // 代理端口，宿主和容器相同
-	TZ        string
+	Image          string // 例如 agy-rotate:local
+	WebPort        int    // 看板端口，宿主和容器相同
+	ProxyPort      int    // 代理端口，宿主和容器相同
+	WebBind        string // 看板宿主机绑定地址，默认仅本机
+	ProxyBind      string // 代理宿主机绑定地址，默认仅本机
+	TZ             string
+	PublicURL      string // 远程管理后台和网关的公开地址，空时使用本机地址
+	RemoteEnabled  bool
+	SessionIdle    string
+	AllowedTargets string
 }
 
 // ShimParams 是 agy 包装脚本模板参数。
 type ShimParams struct {
-	RealAgy      string // 原版 agy 的绝对路径
-	ProxyAddr    string // 例如 127.0.0.1:18121
-	TerminalMode string // proxy：终端模式走代理（CA 已受信任）；direct：终端模式直连
+	RealAgy         string // 原版 agy 的绝对路径
+	ProxyAddr       string // 例如 127.0.0.1:18121
+	TerminalMode    string // proxy：终端模式走代理（CA 已受信任）；direct：终端模式直连
+	RemoteMode      bool   // true：通过客户端 agent 连接中心网关
+	ClientConfigDir string // 远程客户端配置目录
+	AgentBinary     string // 远程 agent 使用的 agy-rotate 二进制
 }
 
 // ShimMarker 出现在生成的包装脚本里，用来识别脚本是不是本工具写的。
@@ -46,13 +56,36 @@ func ParseShim(script []byte) (p ShimParams, ok bool) {
 			p.ProxyAddr = unshq(v)
 		case "TERMINAL_MODE":
 			p.TerminalMode = unshq(v)
+		case "REMOTE_MODE":
+			p.RemoteMode = unshq(v) == "1"
+		case "CLIENT_CONFIG":
+			p.ClientConfigDir = unshq(v)
+		case "AGENT_BINARY":
+			p.AgentBinary = unshq(v)
 		}
 	}
 	return p, true
 }
 
 // Compose 渲染 compose.yaml。
-func Compose(p ComposeParams) (string, error) { return render(composeTmpl, p) }
+func Compose(p ComposeParams) (string, error) {
+	if p.WebBind == "" {
+		p.WebBind = "127.0.0.1"
+	}
+	if p.ProxyBind == "" {
+		p.ProxyBind = "127.0.0.1"
+	}
+	if p.PublicURL == "" {
+		p.PublicURL = "http://127.0.0.1:" + strconv.Itoa(p.WebPort)
+	}
+	if p.SessionIdle == "" {
+		p.SessionIdle = "30m"
+	}
+	if p.AllowedTargets == "" {
+		p.AllowedTargets = "daily-cloudcode-pa.googleapis.com"
+	}
+	return render(composeTmpl, p)
+}
 
 // Shim 渲染 agy 包装脚本。
 func Shim(p ShimParams) (string, error) { return render(shimTmpl, p) }

@@ -1,0 +1,120 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"github.com/riba2534/agy-rotate/deploy"
+	"github.com/riba2534/agy-rotate/internal/fsutil"
+	"os"
+	"os/exec"
+	"path/filepath"
+)
+
+// ---------------------------------------------------------------- shim
+
+func shimDir() string { return filepath.Join(homeDir(), ".local", "bin") }
+
+func cmdShim(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("用法：agy-rotate shim install [--real 路径] [--dir 目录] [--force] | shim uninstall")
+	}
+	fs := flag.NewFlagSet("shim", flag.ExitOnError)
+	dir := fs.String("dir", shimDir(), "包装脚本所在目录（要在 PATH 里排在原版 agy 前面）")
+	real := fs.String("real", "", "原版 agy 路径，默认从 PATH 里找")
+	force := fs.Bool("force", false, "覆盖不是本工具生成的同名文件")
+	_ = fs.Parse(args[1:])
+	path := filepath.Join(*dir, "agy")
+
+	switch args[0] {
+	case "uninstall":
+		if !isOurShim(path) {
+			return fmt.Errorf("%s 不是 agy-rotate 生成的包装脚本，未删除", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		fmt.Println("已删除", path)
+		return nil
+	case "install":
+		return installShim(ctx, path, *real, *force)
+	}
+	return fmt.Errorf("未知操作 %q", args[0])
+}
+
+func installShim(ctx context.Context, path, real string, force bool) error {
+	if real == "" {
+		var err error
+		if real, err = findRealAgy(filepath.Dir(path)); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Stat(path); err == nil && !isOurShim(path) && !force {
+		return fmt.Errorf("%s 已存在且不是 agy-rotate 生成的，加 --force 覆盖", path)
+	}
+	mode := "direct"
+	if err := checkCATrust(ctx, proxyAddr()); err == nil {
+		mode = "proxy"
+	}
+	script, err := deploy.Shim(deploy.ShimParams{RealAgy: real, ProxyAddr: proxyAddr(), TerminalMode: mode})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := fsutil.WriteFile(path, []byte(script), 0o755); err != nil {
+		return err
+	}
+	fmt.Printf("已安装 %s（原版 agy：%s）\n", path, real)
+	if mode == "proxy" {
+		fmt.Println("终端模式和 ACP 模式都会走 agy-rotate 代理")
+	} else {
+		fmt.Println("ACP 模式会走代理；终端模式需要先运行 agy-rotate ca trust（安装后会自动更新本脚本）")
+	}
+	if resolved, err := exec.LookPath("agy"); err == nil && resolved != path {
+		fmt.Printf("注意：PATH 里的 agy 解析到 %s，请把 %s 放到 PATH 更前面\n", resolved, filepath.Dir(path))
+	}
+	return nil
+}
+
+// refreshShimMode 在 CA 信任状态变化后重写已安装的包装脚本。
+func refreshShimMode(ctx context.Context) error {
+	path := filepath.Join(shimDir(), "agy")
+	sp, ok := readShim(path)
+	if !ok || sp.RealAgy == "" {
+		return nil
+	}
+	return installShim(ctx, path, sp.RealAgy, false)
+}
+
+// readShim 读取本工具生成的包装脚本；文件不存在或不是本工具生成的时 ok 为 false。
+func readShim(path string) (deploy.ShimParams, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return deploy.ShimParams{}, false
+	}
+	return deploy.ParseShim(b)
+}
+
+func isOurShim(path string) bool {
+	_, ok := readShim(path)
+	return ok
+}
+
+// findRealAgy 在 PATH 里找原版 agy，跳过包装脚本所在目录和本工具生成的脚本。
+func findRealAgy(skipDir string) (string, error) {
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		if d == "" || filepath.Clean(d) == filepath.Clean(skipDir) {
+			continue
+		}
+		p := filepath.Join(d, "agy")
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() || st.Mode()&0o111 == 0 || isOurShim(p) {
+			continue
+		}
+		return p, nil
+	}
+	return "", errors.New("PATH 里找不到原版 agy，用 --real 指定")
+}

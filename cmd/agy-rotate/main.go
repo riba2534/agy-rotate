@@ -12,15 +12,20 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/riba2534/agy-rotate/internal/auth"
 	"github.com/riba2534/agy-rotate/internal/certs"
+	"github.com/riba2534/agy-rotate/internal/gateway"
 	"github.com/riba2534/agy-rotate/internal/googleapi"
+	"github.com/riba2534/agy-rotate/internal/lease"
 	"github.com/riba2534/agy-rotate/internal/pool"
 	"github.com/riba2534/agy-rotate/internal/proxy"
 	"github.com/riba2534/agy-rotate/internal/store"
@@ -49,6 +54,8 @@ const usage = `agy-rotate：agy 多账号池（自动换号 + Web 看板）
   ca trust|untrust      把本地 CA 加入/移出系统信任（macOS，会弹出系统密码框）
   shim install|uninstall  安装/卸载 ~/.local/bin/agy 包装脚本
   doctor                检查服务、代理、CA 信任和包装脚本
+  client install|uninstall|status  安装、卸载或检查远程网关客户端
+  agent                 运行远程网关本地 agent
   version               打印版本
 
 服务地址默认 http://127.0.0.1:18120（看板）和 127.0.0.1:18121（代理），
@@ -84,6 +91,10 @@ func main() {
 		err = cmdShim(ctx, args)
 	case "doctor":
 		err = cmdDoctor(ctx, args)
+	case "client":
+		err = cmdClient(ctx, args)
+	case "agent":
+		err = cmdAgent(ctx, args)
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -105,6 +116,59 @@ func envOr(key, def string) string {
 	return def
 }
 
+func envBool(key string, def bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	switch strings.ToLower(v) {
+	case "1", "true", "yes", "on", "enabled":
+		return true
+	case "0", "false", "no", "off", "disabled":
+		return false
+	default:
+		return def
+	}
+}
+
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 65535 {
+		return def
+	}
+	return n
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return def
+	}
+	return d
+}
+
+func envCSV(key string, def string) []string {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		v = def
+	}
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 // ---------------------------------------------------------------- serve
 
 func cmdServe(ctx context.Context, args []string) error {
@@ -115,6 +179,9 @@ func cmdServe(ctx context.Context, args []string) error {
 	publicURL := fs.String("public-url", envOr("AGY_ROTATE_PUBLIC_URL", fmt.Sprintf("http://127.0.0.1:%d", defaultWebPort)), "浏览器访问看板的地址（OAuth 回调基于它）")
 	proxyAddr := fs.String("proxy-addr", envOr("AGY_ROTATE_PROXY_ADDR", fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)), "agy 连接代理用的地址（只用于页面说明）")
 	_ = fs.Parse(args)
+	remoteEnabled := envBool("AGY_ROTATE_REMOTE_ENABLED", false)
+	sessionIdle := envDuration("AGY_ROTATE_SESSION_IDLE", 30*time.Minute)
+	allowedTargets := envCSV("AGY_ROTATE_ALLOWED_TARGETS", certs.DailyHost)
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
@@ -134,8 +201,23 @@ func cmdServe(ctx context.Context, args []string) error {
 		return fmt.Errorf("打开账号库: %w", err)
 	}
 	defer st.Close()
+	bootstrapToken := strings.TrimSpace(os.Getenv("AGY_ROTATE_BOOTSTRAP_TOKEN"))
+	if bootstrapToken != "" {
+		initialized, settingErr := st.GetSetting(ctx, "gateway.bootstrap_initialized")
+		if settingErr != nil {
+			return fmt.Errorf("读取远程注册状态: %w", settingErr)
+		}
+		if initialized == "" {
+			if err := st.SetSetting(ctx, "gateway.bootstrap_token", bootstrapToken); err != nil {
+				return fmt.Errorf("保存远程注册 token: %w", err)
+			}
+			if err := st.SetSetting(ctx, "gateway.bootstrap_initialized", "1"); err != nil {
+				return fmt.Errorf("保存远程注册状态: %w", err)
+			}
+		}
+	}
 
-	api := googleapi.New(secret)
+	api := googleapi.NewWithOAuthProfile(strings.TrimSpace(os.Getenv("AGY_ROTATE_CLIENT_ID")), secret)
 	p, err := pool.New(st, api, pool.Config{}, log)
 	if err != nil {
 		return fmt.Errorf("初始化账号池: %w", err)
@@ -143,6 +225,48 @@ func cmdServe(ctx context.Context, args []string) error {
 	ca, err := certs.LoadOrCreate(*dataDir)
 	if err != nil {
 		return fmt.Errorf("加载本地 CA: %w", err)
+	}
+	var (
+		adminAuth     *auth.Manager
+		gatewayServer *gateway.Gateway
+		gatewayAdmin  http.Handler
+	)
+	if remoteEnabled {
+		passwordHash := strings.TrimSpace(os.Getenv("AGY_ROTATE_ADMIN_PASSWORD_HASH"))
+		if passwordHash == "" {
+			password := os.Getenv("AGY_ROTATE_ADMIN_PASSWORD")
+			if strings.TrimSpace(password) == "" {
+				return errors.New("远程网关已启用，但缺少 AGY_ROTATE_ADMIN_PASSWORD_HASH")
+			}
+			passwordHash, err = auth.HashPassword(password)
+			if err != nil {
+				return fmt.Errorf("生成管理员密码哈希: %w", err)
+			}
+		}
+		adminAuth, err = auth.New(passwordHash)
+		if err != nil {
+			return fmt.Errorf("初始化管理员认证: %w", err)
+		}
+		adminAuth.CookieSecure = strings.HasPrefix(strings.ToLower(strings.TrimSpace(*publicURL)), "https://")
+		sessions, err := lease.New(lease.Config{Base: p, Accounts: p, Store: st, Idle: sessionIdle, Log: log})
+		if err != nil {
+			return fmt.Errorf("初始化远程会话调度: %w", err)
+		}
+		gatewayServer, err = gateway.New(gateway.Config{
+			Rotator:        p,
+			Sessions:       sessions,
+			Machines:       st,
+			Settings:       st,
+			BootstrapToken: bootstrapToken,
+			AllowedHosts:   allowedTargets,
+			SessionIdle:    sessionIdle,
+			PublicEnabled:  true,
+			Log:            log,
+		})
+		if err != nil {
+			return fmt.Errorf("初始化远程网关: %w", err)
+		}
+		gatewayAdmin = gateway.AdminHandler(gateway.AdminConfig{Registry: st, Settings: st})
 	}
 
 	proxySrv := &http.Server{
@@ -154,12 +278,20 @@ func cmdServe(ctx context.Context, args []string) error {
 	webSrv := &http.Server{
 		Addr: *webListen,
 		Handler: web.New(web.Config{
-			Ctl:       p,
-			OAuth:     api,
-			PublicURL: *publicURL,
-			CAPEM:     ca.CertPEM(),
-			ProxyAddr: *proxyAddr,
-			Log:       log,
+			Ctl:          p,
+			OAuth:        api,
+			PublicURL:    *publicURL,
+			CAPEM:        ca.CertPEM(),
+			ProxyAddr:    *proxyAddr,
+			AdminAuth:    adminAuth,
+			GatewayAdmin: gatewayAdmin,
+			Gateway: func() http.Handler {
+				if gatewayServer == nil {
+					return nil
+				}
+				return gatewayServer.Handler()
+			}(),
+			Log: log,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Minute,
@@ -216,6 +348,9 @@ func cmdHealthcheck(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/healthz", nil)
+	if u, parseErr := url.Parse(envOr("AGY_ROTATE_PUBLIC_URL", "")); parseErr == nil && u.Host != "" {
+		req.Host = u.Host
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err

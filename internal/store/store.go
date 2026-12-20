@@ -83,6 +83,55 @@ var migrations = []string{
 		key   TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	) STRICT;`,
+	`CREATE TABLE machines (
+		id             TEXT PRIMARY KEY,
+		name           TEXT NOT NULL,
+		token_hash     TEXT NOT NULL UNIQUE,
+		token_prefix   TEXT NOT NULL,
+		enabled        INTEGER NOT NULL,
+		created_at     INTEGER NOT NULL,
+		last_seen_at   INTEGER,
+		last_ip        TEXT NOT NULL,
+		client_version TEXT NOT NULL,
+		note           TEXT NOT NULL
+	) STRICT;
+	CREATE TABLE gateway_sessions (
+		machine_id    TEXT NOT NULL,
+		session_id    TEXT NOT NULL,
+		grp           TEXT NOT NULL,
+		email         TEXT NOT NULL,
+		created_at    INTEGER NOT NULL,
+		last_seen_at  INTEGER NOT NULL,
+		request_count INTEGER NOT NULL,
+		released_at   INTEGER,
+		PRIMARY KEY (machine_id, session_id, grp)
+	) STRICT;
+	CREATE INDEX gateway_sessions_seen ON gateway_sessions (last_seen_at);
+	CREATE TABLE gateway_requests (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		time         INTEGER NOT NULL,
+		machine_id   TEXT NOT NULL,
+		session_id   TEXT NOT NULL,
+		email        TEXT NOT NULL,
+		grp          TEXT NOT NULL,
+		model        TEXT NOT NULL,
+		method       TEXT NOT NULL,
+		status       INTEGER NOT NULL,
+		duration_ms  INTEGER NOT NULL,
+		retry_count  INTEGER NOT NULL,
+		request_id   TEXT NOT NULL,
+		error_kind   TEXT NOT NULL
+	) STRICT;
+	CREATE INDEX gateway_requests_time ON gateway_requests (time);
+	CREATE TABLE audit_events (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		time       INTEGER NOT NULL,
+		actor      TEXT NOT NULL,
+		kind       TEXT NOT NULL,
+		machine_id TEXT NOT NULL,
+		detail     TEXT NOT NULL
+	) STRICT;
+	CREATE INDEX audit_events_time ON audit_events (time, id);`,
 }
 
 // Open 打开数据库（不存在时创建，所在目录不存在时以 0700 创建），把文件权限收紧到 0600，并执行未完成的迁移。

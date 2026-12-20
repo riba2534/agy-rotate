@@ -1,10 +1,58 @@
 #!/bin/sh
 # agy-rotate shim
 # 由 `agy-rotate shim install` 生成，卸载用 `agy-rotate shim uninstall`。
-# agy-rotate 在线时让 agy 走本地代理（按请求换号）；不在线或设置了 AGY_ROTATE_BYPASS=1 时直接运行原版 agy。
 REAL_AGY={{shq .RealAgy}}
 PROXY={{shq .ProxyAddr}}
 TERMINAL_MODE={{shq .TerminalMode}}
+REMOTE_MODE={{if .RemoteMode}}'1'{{else}}'0'{{end}}
+CLIENT_CONFIG={{shq .ClientConfigDir}}
+AGENT_BINARY={{shq .AgentBinary}}
+CLIENT_CA_BUNDLE="$CLIENT_CONFIG/ca-bundle.pem"
+
+# 远程模式每次为一个 agy 进程启动带 session 的本地 agent。
+if [ "$REMOTE_MODE" = "1" ] && [ -z "$AGY_ROTATE_BYPASS" ]; then
+  if [ -f "$CLIENT_CA_BUNDLE" ]; then
+    SSL_CERT_FILE="$CLIENT_CA_BUNDLE"
+    export SSL_CERT_FILE
+  fi
+  SESSION="${AGY_ROTATE_SESSION_ID:-}"
+  if [ -z "$SESSION" ]; then
+    SESSION="agy-$(date +%s)-$$-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  fi
+  TMP="${TMPDIR:-/tmp}/agy-rotate-agent-$$"
+  OUT="$TMP.out"
+  mkdir -p "$TMP" 2>/dev/null || exit 1
+  cleanup_remote() {
+    if [ -n "${AGENT_PID:-}" ]; then kill "$AGENT_PID" 2>/dev/null || true; wait "$AGENT_PID" 2>/dev/null || true; fi
+    rm -rf "$TMP"
+  }
+  trap cleanup_remote EXIT INT TERM
+  AGY_ROTATE_CLIENT_DIR="$CLIENT_CONFIG" "$AGENT_BINARY" agent --session "$SESSION" --listen 127.0.0.1:0 >"$OUT" 2>&1 &
+  AGENT_PID=$!
+  AGENT_ADDR=""
+  i=0
+  while [ "$i" -lt 50 ]; do
+    AGENT_ADDR=$(sed -n 's/^AGY_ROTATE_AGENT_LISTEN=//p' "$OUT" | tail -n 1)
+    [ -n "$AGENT_ADDR" ] && break
+    kill -0 "$AGENT_PID" 2>/dev/null || break
+    i=$((i + 1))
+    sleep 0.1
+done
+  if [ -z "$AGENT_ADDR" ]; then
+    cat "$OUT" >&2
+    exit 1
+  fi
+  if [ "$1" = "acp" ]; then
+    shift
+    case " $* " in
+      *" --cloud_code_endpoint"*) "$REAL_AGY" acp "$@"; exit $? ;;
+    esac
+    "$REAL_AGY" acp --cloud_code_endpoint "http://$AGENT_ADDR" "$@"
+    exit $?
+  fi
+  HTTPS_PROXY="http://$AGENT_ADDR" https_proxy="http://$AGENT_ADDR" "$REAL_AGY" "$@"
+  exit $?
+fi
 
 if [ -z "$AGY_ROTATE_BYPASS" ] && curl -fsS -m 1 --noproxy '*' -o /dev/null "http://$PROXY/healthz" 2>/dev/null; then
   if [ "$1" = "acp" ]; then

@@ -1,0 +1,26 @@
+sequenceDiagram
+    participant C as agy 客户端
+    participant S as shim
+    participant A as 本地 agent
+    participant G as 中心网关
+    participant L as 会话调度器
+    participant P as 账号池
+    participant O as Cloud Code
+
+    C->>S: 启动 agy 或 agy acp
+    S->>A: 启动带 session ID 的 agent
+    C->>A: 发送 Cloud Code 请求
+    A->>G: HTTPS forward + machine token
+    G->>L: 校验机器和会话
+    L->>P: 选择或复用账号
+    P-->>L: access token 和 project
+    L-->>G: 返回租约
+    G->>O: 替换 Authorization 后发送
+    O-->>G: 流式响应
+    G-->>A: 流式响应
+    A-->>C: 原样交还
+
+    O-->>G: 账号级 429 或 401
+    G->>P: 冷却、刷新或报告账号
+    P-->>G: 下一账号租约
+    G->>O: 重放尚未开始响应的请求
