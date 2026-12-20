@@ -1,22 +1,10 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>登录 agy-rotate</title>
-<link rel="stylesheet" href="/static/style.css">
-<script src="/static/login.js" defer></script>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark light">
+<title>登录 · agy-rotate</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/static/style.css"><script src="/static/login.js" defer></script>
 </head>
-<body>
-<main class="login-page">
-  <section class="panel login-panel">
-    <h1>登录 agy-rotate</h1>
-    <form id="login-form">
-      <label>管理员密码<input id="password" type="password" autocomplete="current-password" autofocus required></label>
-      <p id="error" class="alert" hidden></p>
-      <button class="primary" type="submit">登录</button>
-    </form>
-  </section>
-</main>
+<body class="login-bg">
+<main class="login-page"><section class="login-card" aria-labelledby="login-title"><div class="brand login-brand"><span class="brand-mark">a/</span><span><strong>agy-rotate</strong><small>Gateway Console</small></span></div><div class="login-heading"><p class="eyebrow">CENTRAL GATEWAY</p><h1 id="login-title">登录运维控制台</h1><p class="muted">管理账号池、接入机器和网关运行状态。</p></div><form id="login-form"><label for="password">管理员密码</label><input id="password" type="password" autocomplete="current-password" autofocus required><p id="error" class="form-error" role="alert" hidden></p><button id="login-submit" class="button primary wide" type="submit">登录控制台 <span aria-hidden="true">→</span></button></form><p class="login-foot muted small">仅限授权管理员使用 · <span class="mono">agy-rotate</span></p></section></main>
 </body>
 </html>
