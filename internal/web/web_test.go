@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/riba2534/agy-rotate/internal/auth"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
@@ -256,6 +257,42 @@ func TestHealthz(t *testing.T) {
 	rec := e.do("GET", "/healthz", "", false)
 	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"ok":true}` {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAdminAuthProtectsDashboard(t *testing.T) {
+	hash, err := auth.HashPassword("admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	am, err := auth.New(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t, func(c *Config) { c.AdminAuth = am })
+	if rec := e.do("GET", "/api/state", "", false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录状态码 %d", rec.Code)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"password":"admin-password"}`))
+	req.Host = testHost
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("登录状态码 %d：%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 2 {
+		t.Fatalf("登录 cookie 数量 %d", len(cookies))
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Host = testHost
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec = httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("登录后状态码 %d：%s", rec.Code, rec.Body.String())
 	}
 }
 

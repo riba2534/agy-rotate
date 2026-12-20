@@ -323,6 +323,29 @@ Pro 号的额度分两组，每组有 5 小时和每周两个窗口，一组的�
 - **受限的本地 CA**：CA 带关键名称约束，只允许上面两个域名（及其子域名），并排除所有 IP 地址；私钥只在 `data/` 里。`agy-rotate ca untrust` 一条命令撤销信任。
 - **密钥不进仓库**：OAuth client secret 在 `setup` 时从本机的 `agy` 探测（也可以用环境变量提供），只写进 `.env`（0600）。
 
+## 中心网关和远程机器
+
+中心服务可以把看板地址同时作为远程网关入口。Compose 中设置 `AGY_ROTATE_REMOTE_ENABLED=true`，并把 `AGY_ROTATE_PUBLIC_URL` 设置成 reverse proxy 暴露的 HTTPS 地址。远程机器使用一次性注册 token 安装本地 agent 和 `agy` 包装脚本，之后直接运行 `agy` 即可。远程 agent 只通过 HTTPS 流式请求访问中心，不会拿到账号池里的 refresh token。
+
+建议的安装形式如下，token 通过标准输入传入，避免出现在 shell 历史里：
+
+```bash
+printf '%s' "$AGY_ROTATE_REGISTER_TOKEN" | agy-rotate client install \
+  --server https://agy.home.example:23333 --token-stdin --name laptop
+```
+
+客户端配置和 machine token 位于 `~/.config/agy-rotate-client/`，token 文件权限为 0600。机器被撤销后，本地 agent 会收到 401，运行 `agy-rotate client install` 重新注册即可。
+
+中心网关相关环境变量如下：
+
+| 变量 | 用途 | 默认值 |
+|---|---|---|
+| `AGY_ROTATE_REMOTE_ENABLED` | 开启远程网关接口 | `false` |
+| `AGY_ROTATE_SESSION_IDLE` | 会话租约空闲释放时间 | `30m` |
+| `AGY_ROTATE_ALLOWED_TARGETS` | 允许转发的 Cloud Code 主机 | `daily-cloudcode-pa.googleapis.com` |
+
+远程管理后台必须通过 HTTPS 暴露，并使用管理员密码登录。不要把中心服务直接暴露成无认证的开放代理。
+
 ## 常见问题
 
 **会影响 `agy` 自己登录的账号吗？** 不会。代理不碰那个账号，它只用于两个 cloudcode-pa 域名以外的请求（例如 `aicode.googleapis.com` 的配置拉取）；模型请求一律换成池里账号的令牌。
