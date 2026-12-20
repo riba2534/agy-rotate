@@ -150,18 +150,22 @@ func cmdSetup(ctx context.Context, args []string) error {
 			fmt.Println("未找到新的 client ID，沿用默认 client ID")
 		}
 	}
-	// 即使 .env 里已有旧 secret，也优先尝试从当前 agy 发现新的 client ID
-	// 和 secret，避免升级 agy 后继续使用旧 OAuth client。
-	if bin, findErr := func() (string, error) {
-		oldPath := os.Getenv("PATH")
-		defer os.Setenv("PATH", oldPath)
-		os.Setenv("PATH", pathWithout(oldPath, shimDir()))
-		return googleapi.FindAgyBinary()
-	}(); findErr == nil {
-		c := googleapi.New("")
-		if profile, profileErr := oauthprofile.Discover(ctx, c.HTTP, c.TokenURL, bin); profileErr == nil {
-			secret, clientID = profile.ClientSecret, profile.ClientID
-			fmt.Println("已根据当前 agy 更新 OAuth client profile")
+	// 已有完整 profile 时必须保留它：账号库里的 refresh_token 与签发它的
+	// OAuth client 绑定，静默切到当前 agy 的新 client 会让所有旧 token
+	// 在 access token 过期后统一返回 unauthorized_client。只有缺少一半
+	// profile 时才从当前 agy 补齐。
+	if secret == "" || clientID == "" {
+		if bin, findErr := func() (string, error) {
+			oldPath := os.Getenv("PATH")
+			defer os.Setenv("PATH", oldPath)
+			os.Setenv("PATH", pathWithout(oldPath, shimDir()))
+			return googleapi.FindAgyBinary()
+		}(); findErr == nil {
+			c := googleapi.New("")
+			if profile, profileErr := oauthprofile.Discover(ctx, c.HTTP, c.TokenURL, bin); profileErr == nil {
+				secret, clientID = profile.ClientSecret, profile.ClientID
+				fmt.Println("已根据当前 agy 更新 OAuth client profile")
+			}
 		}
 	}
 	env["AGY_ROTATE_CLIENT_SECRET"] = secret
