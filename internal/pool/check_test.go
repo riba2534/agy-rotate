@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -214,11 +215,14 @@ func TestTOSSuspendedOnlyRestoredExplicitly(t *testing.T) {
 	e := newEnv(t, []model.Account{tos})
 	ctx := context.Background()
 
-	if err := e.p.RefreshQuota(ctx, "tos@x"); err != nil {
-		t.Fatal(err)
+	if err := e.p.RefreshQuota(ctx, "tos@x"); !errors.Is(err, model.ErrInvalid) || !strings.Contains(err.Error(), "重新检查") {
+		t.Fatalf("刷新额度应返回 ErrInvalid 提示，得到 %v", err)
 	}
 	e.p.RefreshAll(ctx)
 	e.p.tasks.Wait()
+	if strings.Contains(e.log.String(), "检查账号失败") {
+		t.Fatalf("RefreshAll 应静默跳过：%s", e.log.String())
+	}
 	if _, err := e.p.Import(ctx, []model.ImportItem{{Email: "tos@x", RefreshToken: rtPrefix + "tos@x"}}); err != nil {
 		t.Fatal(err)
 	}
