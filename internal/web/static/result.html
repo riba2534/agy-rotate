@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{if .Error}}添加账号失败{{else}}账号已添加{{end}} · agy-rotate</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="result-page">
+<main class="panel result">
+{{if .Error}}
+  <h1 class="bad-text">添加账号失败</h1>
+  <p>{{.Error}}</p>
+{{else}}
+  <h1 class="ok-text">账号已添加</h1>
+  <p><strong>{{.Email}}</strong> 已加入账号池，状态：{{.Status}}。</p>
+  {{with .Detail}}<p class="muted">{{.}}</p>{{end}}
+{{end}}
+  <p class="muted">可以关闭这个页面，回到看板查看。</p>
+  <p><a href="/">打开看板</a></p>
+</main>
+</body>
+</html>
