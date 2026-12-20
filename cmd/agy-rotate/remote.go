@@ -83,6 +83,9 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	if _, err := certs.LoadOrCreate(client.Dir()); err != nil {
 		return err
 	}
+	if err := prepareClientCABundle(client.Dir()); err != nil {
+		fmt.Fprintf(os.Stderr, "警告：无法生成客户端 CA bundle：%v\n", err)
+	}
 	if err := trustClientCA(filepath.Join(client.Dir(), "ca.pem")); err != nil {
 		fmt.Fprintf(os.Stderr, "警告：无法自动信任本机 CA：%v\n请手动信任 %s\n", err, filepath.Join(client.Dir(), "ca.pem"))
 	}
@@ -115,6 +118,38 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("已注册机器 %s，配置保存在 %s\n已安装远程 agy shim %s\n", out.MachineID, client.Dir(), path)
 	return nil
+}
+
+// prepareClientCABundle 为无法写入系统信任库的 macOS 客户端准备一个
+// 包含系统根证书和 agy-rotate 本地 CA 的 PEM bundle。shim 只在远程模式
+// 下使用它，不影响原版 agy 的其他直接连接。
+func prepareClientCABundle(dir string) error {
+	ca, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	if err != nil {
+		return err
+	}
+	paths := []string{
+		"/etc/ssl/cert.pem",
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/pki/tls/certs/ca-bundle.crt",
+	}
+	var roots []byte
+	for _, path := range paths {
+		roots, err = os.ReadFile(path)
+		if err == nil && len(roots) > 0 {
+			break
+		}
+	}
+	if len(roots) == 0 {
+		return fmt.Errorf("找不到系统 CA bundle")
+	}
+	bundle := make([]byte, 0, len(roots)+len(ca)+1)
+	bundle = append(bundle, roots...)
+	if bundle[len(bundle)-1] != '\n' {
+		bundle = append(bundle, '\n')
+	}
+	bundle = append(bundle, ca...)
+	return os.WriteFile(filepath.Join(dir, "ca-bundle.pem"), bundle, 0o600)
 }
 
 func remoteRegister(ctx context.Context, server, token, name string, out any) error {
