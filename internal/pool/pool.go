@@ -59,7 +59,7 @@ type Pool struct {
 	current   map[model.Group]string
 	threshold float64
 	failures  map[string]int       // 连续临时检查失败次数
-	statusVer map[string]int64     // 状态版本，每次 setStatus 递增；检查结束时据此判断状态是否被别处改过
+	statusVer map[string]int64     // 状态版本，状态真正变化时递增；检查结束时据此判断状态是否被别处改过
 	queued    map[string]time.Time // 推理成功后最近一次排队刷新额度的时间，用于去抖
 
 	// persistMu 串行化 Store 写入：每次写入都在它之下重新取内存快照，
@@ -189,19 +189,20 @@ func (p *Pool) update(email string, fn func(a *model.Account)) error {
 // anyVer 表示 setStatus 不比较状态版本。
 const anyVer = -1
 
-// setStatus 设置账号状态（fn 可同时修改其他字段）并递增状态版本，状态变化时写 status 事件。
-// ver 不是 anyVer 时只在状态版本仍等于 ver 才改状态：检查期间状态被别处改过，就只应用 fn，不用检查结果覆盖。
+// setStatus 设置账号状态（fn 可同时修改其他字段），状态真正变化时递增状态版本并写 status 事件。
+// ver 不是 anyVer 时表示调用方是检查：检查开始后状态版本变过（状态被别处改了），整个检查结果都放弃，fn 也不执行。
 func (p *Pool) setStatus(email string, st model.Status, detail string, fn func(a *model.Account), ver int64) {
 	var changed bool
 	err := p.update(email, func(a *model.Account) {
-		if fn != nil {
-			fn(a)
-		}
 		if ver != anyVer && p.statusVer[email] != ver {
 			return
 		}
-		p.statusVer[email]++
-		changed = a.Status != st
+		if fn != nil {
+			fn(a)
+		}
+		if changed = a.Status != st; changed {
+			p.statusVer[email]++
+		}
 		a.Status, a.StatusDetail = st, detail
 		delete(p.failures, email)
 	})
