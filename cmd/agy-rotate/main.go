@@ -12,9 +12,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -127,6 +129,18 @@ func envBool(key string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 65535 {
+		return def
+	}
+	return n
 }
 
 func envDuration(key string, def time.Duration) time.Duration {
@@ -334,6 +348,9 @@ func cmdHealthcheck(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/healthz", nil)
+	if u, parseErr := url.Parse(envOr("AGY_ROTATE_PUBLIC_URL", "")); parseErr == nil && u.Host != "" {
+		req.Host = u.Host
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err

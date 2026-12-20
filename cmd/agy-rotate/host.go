@@ -107,6 +107,10 @@ func cmdSetup(ctx context.Context, args []string) error {
 	publicURL := fs.String("public-url", envOr("AGY_ROTATE_PUBLIC_URL", ""), "中心网关公开 HTTPS 地址")
 	adminPassword := fs.String("admin-password", "", "管理员初始密码（只用于生成哈希）")
 	bootstrapToken := fs.String("bootstrap-token", "", "机器注册 token，省略时自动生成")
+	webPort := fs.Int("web-port", envInt("AGY_ROTATE_WEB_PORT", defaultWebPort), "看板端口")
+	proxyPort := fs.Int("proxy-port", envInt("AGY_ROTATE_PROXY_PORT", defaultProxyPort), "代理端口")
+	webBind := fs.String("web-bind", envOr("AGY_ROTATE_WEB_BIND", "127.0.0.1"), "看板宿主机绑定地址")
+	proxyBind := fs.String("proxy-bind", envOr("AGY_ROTATE_PROXY_BIND", "127.0.0.1"), "代理宿主机绑定地址")
 	_ = fs.Parse(args)
 
 	if err := os.MkdirAll(filepath.Join(*dir, "data"), 0o700); err != nil {
@@ -183,6 +187,9 @@ func cmdSetup(ctx context.Context, args []string) error {
 			return errors.New("启用远程网关时需要 --admin-password 或已有 AGY_ROTATE_ADMIN_PASSWORD_HASH")
 		}
 		if strings.TrimSpace(*bootstrapToken) == "" {
+			*bootstrapToken = strings.TrimSpace(env["AGY_ROTATE_BOOTSTRAP_TOKEN"])
+		}
+		if strings.TrimSpace(*bootstrapToken) == "" {
 			generated, genErr := gateway.NewBootstrapToken()
 			if genErr != nil {
 				return fmt.Errorf("生成机器注册 token: %w", genErr)
@@ -198,7 +205,7 @@ func cmdSetup(ctx context.Context, args []string) error {
 	}
 
 	compose, err := deploy.Compose(deploy.ComposeParams{
-		Image: *image, WebPort: defaultWebPort, ProxyPort: defaultProxyPort, TZ: *tz,
+		Image: *image, WebPort: *webPort, ProxyPort: *proxyPort, WebBind: *webBind, ProxyBind: *proxyBind, TZ: *tz,
 		PublicURL: env["AGY_ROTATE_PUBLIC_URL"], RemoteEnabled: *remote,
 		SessionIdle: envOr("AGY_ROTATE_SESSION_IDLE", "30m"), AllowedTargets: envOr("AGY_ROTATE_ALLOWED_TARGETS", certs.DailyHost),
 	})
@@ -219,7 +226,7 @@ func cmdSetup(ctx context.Context, args []string) error {
   2. 启动服务：docker compose -f %s up -d
   3. 导入账号或在看板上添加账号：http://127.0.0.1:%d
   4. 安装 agy 包装脚本：agy-rotate shim install
-`, *dir, composePath, defaultWebPort)
+`, *dir, composePath, *webPort)
 	return nil
 }
 
@@ -237,7 +244,7 @@ func readEnvFile(path string) map[string]string {
 			continue
 		}
 		if k, v, ok := strings.Cut(line, "="); ok {
-			env[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			env[strings.TrimSpace(k)] = strings.ReplaceAll(strings.TrimSpace(v), "$$", "$")
 		}
 	}
 	return env
@@ -247,7 +254,10 @@ func writeEnvFile(path string, env map[string]string) error {
 	var b strings.Builder
 	b.WriteString("# 由 agy-rotate setup 生成，含 client secret，权限 0600\n")
 	for _, k := range slices.Sorted(maps.Keys(env)) {
-		fmt.Fprintf(&b, "%s=%s\n", k, env[k])
+		// 该文件同时被 Docker Compose 当作项目 .env 和 env_file 读取。
+		// Compose 会把单个 $ 当成变量插值，所有值统一写成 $$，
+		// 容器收到的才是原始 client secret 和密码哈希。
+		fmt.Fprintf(&b, "%s=%s\n", k, strings.ReplaceAll(env[k], "$", "$$"))
 	}
 	return fsutil.WriteFile(path, []byte(b.String()), 0o600)
 }

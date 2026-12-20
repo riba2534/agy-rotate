@@ -317,7 +317,7 @@ Pro 号的额度分两组，每组有 5 小时和每周两个窗口，一组的�
 ## 安全设计
 
 - **令牌只在本地**：refresh_token 和 access token 只保存在 `data/agy-rotate.db`（文件 0600、目录 0700），不写日志、不出现在任何接口响应里；上游错误信息先脱敏再记录。
-- **只监听本机**：看板和代理只发布到 127.0.0.1。看板校验 Host 头，防止 DNS rebinding；修改状态的接口要求请求头 `X-Agy-Rotate: 1`，防止跨站请求；OAuth 回调由一次性 state 和 PKCE 保护。
+- **默认只监听本机**：本地模式的看板和代理只发布到 127.0.0.1。远程中心模式只把看板绑定到明确指定的 IPv4 内网地址，代理仍只发布到 127.0.0.1，并要求通过 HTTPS 管理后台登录。看板校验 Host 头，防止 DNS rebinding；修改状态的接口要求请求头 `X-Agy-Rotate: 1`，防止跨站请求；OAuth 回调由一次性 state 和 PKCE 保护。
 - **网页无法借用代理**：代理拒绝带 `Origin`、`Sec-Fetch-*` 头的请求，浏览器里的网页不能通过本地代理消耗额度。
 - **只拦截两个域名**：代理只解开 `daily-cloudcode-pa.googleapis.com` 和 `cloudcode-pa.googleapis.com` 的 TLS，其他域名原样转发。
 - **受限的本地 CA**：CA 带关键名称约束，只允许上面两个域名（及其子域名），并排除所有 IP 地址；私钥只在 `data/` 里。`agy-rotate ca untrust` 一条命令撤销信任。
@@ -326,6 +326,8 @@ Pro 号的额度分两组，每组有 5 小时和每周两个窗口，一组的�
 ## 中心网关和远程机器
 
 中心服务可以把看板地址同时作为远程网关入口。Compose 中设置 `AGY_ROTATE_REMOTE_ENABLED=true`，并把 `AGY_ROTATE_PUBLIC_URL` 设置成 reverse proxy 暴露的 HTTPS 地址。远程机器使用一次性注册 token 安装本地 agent 和 `agy` 包装脚本，之后直接运行 `agy` 即可。远程 agent 只通过 HTTPS 流式请求访问中心，不会拿到账号池里的 refresh token。
+
+中心首次部署可以直接运行 `agy-rotate setup --remote --public-url https://agy.home.example:23333 --admin-password '初始密码' --web-bind 192.0.2.10 --web-port 18130 --proxy-port 18131`。其中 `--web-bind` 只应填写中心机器的内网 IPv4 地址，reverse proxy 反代到这个地址，不能改成 `0.0.0.0`。
 
 建议的安装形式如下，token 通过标准输入传入，避免出现在 shell 历史里：
 
@@ -341,8 +343,11 @@ printf '%s' "$AGY_ROTATE_REGISTER_TOKEN" | agy-rotate client install \
 | 变量 | 用途 | 默认值 |
 |---|---|---|
 | `AGY_ROTATE_REMOTE_ENABLED` | 开启远程网关接口 | `false` |
+| `AGY_ROTATE_PUBLIC_URL` | 管理后台、OAuth 回调和远程客户端使用的公开 HTTPS 地址 | 本机 HTTP 地址 |
 | `AGY_ROTATE_SESSION_IDLE` | 会话租约空闲释放时间 | `30m` |
 | `AGY_ROTATE_ALLOWED_TARGETS` | 允许转发的 Cloud Code 主机 | `daily-cloudcode-pa.googleapis.com` |
+| `AGY_ROTATE_ADMIN_PASSWORD_HASH` | 管理后台 PBKDF2-SHA256 密码哈希 | 必填（远程模式） |
+| `AGY_ROTATE_BOOTSTRAP_TOKEN` | 首次机器注册 token，注册成功后只使用一次 | 自动生成 |
 
 远程管理后台必须通过 HTTPS 暴露，并使用管理员密码登录。不要把中心服务直接暴露成无认证的开放代理。
 

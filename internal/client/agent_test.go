@@ -2,11 +2,16 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAgentForwardHeadersAndStreaming(t *testing.T) {
@@ -72,5 +77,69 @@ func TestAgentContextShutdown(t *testing.T) {
 	cancel()
 	if err := a.ListenAndServe(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSingleConnListenerWaitsForConnectionClose(t *testing.T) {
+	left, right := net.Pipe()
+	defer right.Close()
+	l := newSingleConnListener(left)
+	first, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := l.Accept()
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		t.Fatalf("second Accept returned before the connection closed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	_ = first.Close()
+	select {
+	case err := <-second:
+		if err == nil {
+			t.Fatal("second Accept unexpectedly succeeded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second Accept did not unblock after connection close")
+	}
+}
+
+func TestAgentCONNECTForward(t *testing.T) {
+	central := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/gateway/v1/forward" || r.Header.Get("X-Agy-Target-Host") != "daily-cloudcode-pa.googleapis.com" {
+			t.Fatalf("unexpected gateway request %s %#v", r.URL, r.Header)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer central.Close()
+	a, err := NewAgent(AgentConfig{Server: central.URL, Token: "agy_machine_t", Session: "agy-session", CADir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(a)
+	defer proxy.Close()
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(a.ca.CertPEM()) {
+		t.Fatal("append agent CA")
+	}
+	proxyURL, _ := url.Parse(proxy.URL)
+	client := &http.Client{Transport: &http.Transport{
+		Proxy:           http.ProxyURL(proxyURL),
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+	}}
+	resp, err := client.Post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusAccepted || string(b) != `{"ok":true}` {
+		t.Fatalf("response %d %q", resp.StatusCode, b)
 	}
 }

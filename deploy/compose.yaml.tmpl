@@ -18,8 +18,8 @@ services:
       AGY_ROTATE_ALLOWED_TARGETS: {{.AllowedTargets}}
       TZ: {{.TZ}}
     ports:
-      - "127.0.0.1:{{.WebPort}}:{{.WebPort}}"
-      - "127.0.0.1:{{.ProxyPort}}:{{.ProxyPort}}"
+      - "{{.WebBind}}:{{.WebPort}}:{{.WebPort}}"
+      - "{{.ProxyBind}}:{{.ProxyPort}}:{{.ProxyPort}}"
     volumes:
       - ./data:/data
     healthcheck:
