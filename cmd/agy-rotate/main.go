@@ -117,6 +117,7 @@ func cmdServe(ctx context.Context, args []string) error {
 	_ = fs.Parse(args)
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(log)
 
 	secret := strings.TrimSpace(os.Getenv("AGY_ROTATE_CLIENT_SECRET"))
 	if secret == "" {

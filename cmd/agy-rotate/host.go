@@ -437,7 +437,7 @@ func loginKeychain() string {
 }
 
 func caTrust(ctx context.Context) error {
-	pemBytes, err := fetchCAPEM(ctx)
+	pemBytes, err := fetchValidatedCAPEM(ctx)
 	if err != nil {
 		return err
 	}
@@ -501,6 +501,19 @@ func caUntrust(ctx context.Context) error {
 	}
 	fmt.Printf("已删除 %d 张 agy-rotate CA 及其信任设置；终端模式的 agy 不再走代理（ACP 模式不受影响）\n", len(hashes))
 	return refreshShimMode(ctx)
+}
+
+// fetchValidatedCAPEM 从服务取 CA 证书，并确认它是本工具生成的受约束 CA，
+// 防止服务地址被改或端口被别的程序占用时信任任意根证书。
+func fetchValidatedCAPEM(ctx context.Context) ([]byte, error) {
+	pemBytes, err := fetchCAPEM(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := certs.ValidatePEM(pemBytes); err != nil {
+		return nil, fmt.Errorf("从 %s 拿到的证书不是 agy-rotate 生成的受约束 CA，拒绝信任：%w", serverURL(), err)
+	}
+	return pemBytes, nil
 }
 
 func fetchCAPEM(ctx context.Context) ([]byte, error) {
