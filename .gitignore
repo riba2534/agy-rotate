@@ -1,10 +1,11 @@
-node_modules/
+/bin/
+/dist/
 *.log
 .DS_Store
 .env
 .env.*
 *.pem
 *.key
+*.db
+*.db-journal
 client.json
-control.token
-antigravity-oauth-token
