@@ -1,0 +1,82 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"github.com/riba2534/agy-rotate/internal/model"
+	"net/http"
+	"os/exec"
+	"path/filepath"
+)
+
+// ---------------------------------------------------------------- doctor
+
+func cmdDoctor(ctx context.Context, _ []string) error {
+	failed := 0
+	check := func(name string, err error, okText string) {
+		if err != nil {
+			failed++
+			fmt.Printf("[失败] %s：%v\n", name, err)
+			return
+		}
+		fmt.Printf("[正常] %s：%s\n", name, okText)
+	}
+
+	err := apiCall(ctx, http.MethodGet, "/healthz", nil, nil)
+	check("看板", err, serverURL())
+
+	check("代理", probeProxyHealth(ctx), proxyAddr())
+
+	var st model.State
+	if err := apiCall(ctx, http.MethodGet, "/api/state", nil, &st); err != nil {
+		check("账号", err, "")
+	} else {
+		active := countActive(st.Accounts)
+		var e error
+		if active == 0 {
+			e = fmt.Errorf("共 %d 个账号，没有可用的", len(st.Accounts))
+		}
+		check("账号", e, fmt.Sprintf("可用 %d / 共 %d", active, len(st.Accounts)))
+	}
+
+	err = checkCATrust(ctx, proxyAddr())
+	if err != nil {
+		fmt.Printf("[提示] CA 信任：未受信任（%v）。终端模式的 agy 不会走代理；运行 agy-rotate ca trust 修复。ACP 模式不受影响\n", err)
+	} else {
+		fmt.Println("[正常] CA 信任：通过代理访问 daily-cloudcode-pa 的 TLS 握手成功")
+	}
+
+	shim := filepath.Join(shimDir(), "agy")
+	sp, installed := readShim(shim)
+	resolved, lerr := exec.LookPath("agy")
+	switch {
+	case !installed:
+		fmt.Printf("[提示] 包装脚本：未安装（agy-rotate shim install）\n")
+	case lerr != nil || resolved != shim:
+		failed++
+		fmt.Printf("[失败] 包装脚本：已安装在 %s，但 PATH 里的 agy 解析到 %q\n", shim, resolved)
+	default:
+		mode := "只有 ACP 模式走代理"
+		if sp.TerminalMode == "proxy" {
+			mode = "终端模式和 ACP 模式都走代理"
+		}
+		fmt.Printf("[正常] 包装脚本：%s（原版 %s，%s）\n", shim, sp.RealAgy, mode)
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d 项检查失败", failed)
+	}
+	return nil
+}
+
+func probeProxyHealth(ctx context.Context) error {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+proxyAddr()+"/healthz", nil)
+	resp, err := localHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
