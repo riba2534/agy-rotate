@@ -146,9 +146,9 @@ func TestSetEnabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	eq(t, "Store", e.st.account(t, "a@x").Enabled, false)
-	eq(t, "account 事件", e.lastDetail(model.EventAccount), "停用账号 a@x")
-	eq(t, "停用后换号", e.pick(t, gem), "b@x")
-	eq(t, "切换原因", e.lastDetail(model.EventSwitch), "Gemini 组：a@x 已停用，切到 b@x（剩余 50%）")
+	eq(t, "account 事件", e.lastDetail(model.EventAccount), "禁用账号 a@x")
+	eq(t, "禁用后换号", e.pick(t, gem), "b@x")
+	eq(t, "切换原因", e.lastDetail(model.EventSwitch), "Gemini 组：a@x 已禁用，切到 b@x（剩余 50%）")
 	e.p.SetEnabled(ctx, "a@x", true)
 	eq(t, "account 事件", e.lastDetail(model.EventAccount), "启用账号 a@x")
 	if err := e.p.SetEnabled(ctx, "nobody@x", true); !errors.Is(err, model.ErrNotFound) {
@@ -210,7 +210,7 @@ func TestAddAccountNewAndMerge(t *testing.T) {
 	eq(t, "保留 refresh_token", got.RefreshToken, rtPrefix+"new@x")
 	eq(t, "更新 access token", got.AccessToken, atPrefix+"new@x#9")
 	eq(t, "保留备注", got.Note, "P20 印度")
-	eq(t, "保留停用状态", got.Enabled, false)
+	eq(t, "保留禁用状态", got.Enabled, false)
 	eq(t, "CreatedAt 不变", got.CreatedAt, t0)
 	eq(t, "再次 Recheck", e.api.loadCount("new@x"), 2)
 	eq(t, "事件", e.lastDetail(model.EventAccount), "更新账号 new@x 的授权")
@@ -276,4 +276,37 @@ func TestImport(t *testing.T) {
 	if _, err := e.p.Import(ctx, []model.ImportItem{{Email: " ", RefreshToken: "r"}}); err == nil {
 		t.Fatal("邮箱为空应报错")
 	}
+}
+
+func TestNaturalCompare(t *testing.T) {
+	less := [][2]string{
+		{"P2", "P10"}, {"P10", "P19"}, {"P9 印度", "P10 美国"}, {"", "P1"}, {"P", "P1"},
+		{"P1", "Pa"}, {"1", "a"}, {"x2y3", "x2y10"}, {"P99999999999999999999", "P100000000000000000000"},
+	}
+	for _, c := range less {
+		if naturalCompare(c[0], c[1]) >= 0 || naturalCompare(c[1], c[0]) <= 0 {
+			t.Errorf("应有 %q < %q", c[0], c[1])
+		}
+	}
+	for _, c := range [][2]string{{"P10", "P10"}, {"P02", "P2"}} {
+		if naturalCompare(c[0], c[1]) != 0 {
+			t.Errorf("应有 %q == %q", c[0], c[1])
+		}
+	}
+}
+
+func TestStateSortsNoteNaturally(t *testing.T) {
+	var accs []model.Account
+	for _, n := range [][2]string{{"a@x", "P10"}, {"b@x", "P2"}, {"c@x", "P19"}, {"d@x", "P1"}, {"e@x", "P2"}, {"f@x", "P3"}} {
+		a := acct(n[0], nil)
+		a.Note = n[1]
+		accs = append(accs, a)
+	}
+	accs[5].Status = model.StatusValidationRequired // 非 active 仍排在后面
+	e := newEnv(t, accs)
+	s, err := e.p.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqSlice(t, "排序", names(s.Accounts), []string{"d@x", "b@x", "e@x", "a@x", "c@x", "f@x"})
 }

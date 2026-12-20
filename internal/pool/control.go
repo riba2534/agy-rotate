@@ -47,9 +47,41 @@ func (p *Pool) State(ctx context.Context) (model.State, error) {
 			}
 			return 1
 		}
-		return cmp.Or(strings.Compare(x.Note, y.Note), strings.Compare(x.Email, y.Email))
+		return cmp.Or(naturalCompare(x.Note, y.Note), strings.Compare(x.Email, y.Email))
 	})
 	return s, nil
+}
+
+// naturalCompare 按自然顺序比较：连续数字按数值比较，例如 P2 < P10 < P19。
+func naturalCompare(a, b string) int {
+	for a != "" && b != "" {
+		da, db := isDigit(a[0]), isDigit(b[0])
+		if da != db {
+			return strings.Compare(a, b)
+		}
+		ra, rb := run(a, da), run(b, db)
+		a, b = a[len(ra):], b[len(rb):]
+		var c int
+		if da {
+			ra, rb = strings.TrimLeft(ra, "0"), strings.TrimLeft(rb, "0")
+			c = cmp.Compare(len(ra), len(rb)) // 去掉前导零后位数多的数值大，不会溢出
+		}
+		if c = cmp.Or(c, strings.Compare(ra, rb)); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+func isDigit(c byte) bool { return '0' <= c && c <= '9' }
+
+// run 返回 s 开头连续的数字（digit 为 true）或非数字段。
+func run(s string, digit bool) string {
+	i := 0
+	for i < len(s) && isDigit(s[i]) == digit {
+		i++
+	}
+	return s[:i]
 }
 
 // view 生成不含令牌的账号视图，调用方持有 p.mu。
@@ -206,7 +238,7 @@ func (p *Pool) SetCurrent(ctx context.Context, email string) error {
 	return nil
 }
 
-// SetEnabled 启用或停用账号；停用的账号不参与轮换和后台检查。
+// SetEnabled 启用或禁用账号；禁用的账号不参与轮换和后台检查。
 func (p *Pool) SetEnabled(ctx context.Context, email string, enabled bool) error {
 	var changed bool
 	if err := p.update(email, func(a *model.Account) {
@@ -216,7 +248,7 @@ func (p *Pool) SetEnabled(ctx context.Context, email string, enabled bool) error
 		return err
 	}
 	if changed {
-		verb := "停用"
+		verb := "禁用"
 		if enabled {
 			verb = "启用"
 		}
