@@ -1,0 +1,278 @@
+// Package gateway 暴露中心 agy-rotate 的远程流式转发接口。
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/riba2534/agy-rotate/internal/certs"
+	"github.com/riba2534/agy-rotate/internal/lease"
+	"github.com/riba2534/agy-rotate/internal/model"
+	"github.com/riba2534/agy-rotate/internal/proxy"
+)
+
+const (
+	defaultMaxBody = 64 << 20
+	machinePrefix  = "agy_machine_"
+)
+
+// MachineRegistry 是中心机器和 token 的最小持久化接口。internal/store.Store 已实现。
+type MachineRegistry interface {
+	CreateMachine(context.Context, model.Machine) error
+	GetMachineByTokenHash(context.Context, string) (model.Machine, error)
+	TouchMachine(context.Context, string, string, string, time.Time) error
+}
+
+// Config 是远程网关配置。
+type Config struct {
+	Rotator        model.Rotator
+	Sessions       *lease.Scheduler
+	Machines       MachineRegistry
+	BootstrapToken string
+	AllowedHosts   []string
+	MaxBody        int64
+	SessionIdle    time.Duration
+	PublicEnabled  bool
+	Log            *slog.Logger
+}
+
+type Gateway struct {
+	cfg     Config
+	proxy   http.Handler
+	allowed map[string]bool
+	log     *slog.Logger
+}
+
+// New 返回可挂载到 Web 服务的网关 handler。
+func New(cfg Config) (*Gateway, error) {
+	if cfg.Rotator == nil {
+		return nil, errors.New("gateway: 缺少账号池")
+	}
+	if cfg.Machines == nil {
+		return nil, errors.New("gateway: 缺少机器注册表")
+	}
+	if cfg.MaxBody <= 0 {
+		cfg.MaxBody = defaultMaxBody
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.DiscardHandler)
+	}
+	if cfg.SessionIdle <= 0 {
+		cfg.SessionIdle = 30 * time.Minute
+	}
+	if len(cfg.AllowedHosts) == 0 {
+		cfg.AllowedHosts = []string{certs.DailyHost}
+	}
+	allowed := make(map[string]bool, len(cfg.AllowedHosts))
+	for _, h := range cfg.AllowedHosts {
+		allowed[strings.ToLower(strings.TrimSpace(h))] = true
+	}
+	sessions := cfg.Sessions
+	if sessions == nil {
+		var err error
+		sessions, err = lease.New(lease.Config{Base: cfg.Rotator, Idle: cfg.SessionIdle, Log: cfg.Log})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &Gateway{cfg: cfg, allowed: allowed, log: cfg.Log,
+		proxy: proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Log: cfg.Log})}, nil
+}
+
+// Handler 返回 /gateway/v1/* 路由。
+func (g *Gateway) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /gateway/v1/health", g.health)
+	mux.HandleFunc("POST /gateway/v1/register", g.register)
+	mux.HandleFunc("POST /gateway/v1/heartbeat", g.heartbeat)
+	mux.HandleFunc("POST /gateway/v1/forward", g.forward)
+	return mux
+}
+
+func (g *Gateway) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remote": g.cfg.PublicEnabled})
+}
+
+type registerRequest struct{ Token, Name string }
+type registerResponse struct {
+	MachineID    string `json:"machine_id"`
+	MachineToken string `json:"machine_token"`
+}
+
+func (g *Gateway) register(w http.ResponseWriter, r *http.Request) {
+	if g.cfg.BootstrapToken == "" {
+		writeError(w, http.StatusNotFound, "remote registration disabled")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var body registerRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid registration body")
+		return
+	}
+	if !secureEqual(body.Token, g.cfg.BootstrapToken) {
+		writeError(w, http.StatusUnauthorized, "invalid bootstrap token")
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = "unnamed"
+	}
+	now := time.Now().UTC()
+	machineID, err := randomID(16)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create machine id")
+		return
+	}
+	token, err := NewMachineToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create machine token")
+		return
+	}
+	hash := MachineTokenHash(token)
+	m := model.Machine{ID: machineID, Name: name, TokenHash: hash, TokenPrefix: token[:min(24, len(token))], Enabled: true,
+		CreatedAt: now, LastIP: remoteIP(r), ClientVersion: r.Header.Get("X-Agy-Client-Version")}
+	if err := g.cfg.Machines.CreateMachine(r.Context(), m); err != nil {
+		writeError(w, http.StatusConflict, "machine registration failed")
+		return
+	}
+	writeJSON(w, http.StatusCreated, registerResponse{MachineID: machineID, MachineToken: token})
+}
+
+func (g *Gateway) heartbeat(w http.ResponseWriter, r *http.Request) {
+	m, ok := g.authenticate(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid machine token")
+		return
+	}
+	if err := g.cfg.Machines.TouchMachine(r.Context(), m.ID, remoteIP(r), r.Header.Get("X-Agy-Client-Version"), time.Now().UTC()); err != nil {
+		writeError(w, http.StatusInternalServerError, "machine heartbeat failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "machine_id": m.ID})
+}
+
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
+	m, ok := g.authenticate(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid machine token")
+		return
+	}
+	if !g.cfg.PublicEnabled {
+		writeError(w, http.StatusForbidden, "remote gateway disabled")
+		return
+	}
+	host := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Agy-Target-Host")))
+	if !g.allowed[host] {
+		writeError(w, http.StatusForbidden, "target host is not allowed")
+		return
+	}
+	path := r.Header.Get("X-Agy-Target-Path")
+	if !validPath(path) {
+		writeError(w, http.StatusBadRequest, "target path must be relative")
+		return
+	}
+	session := strings.TrimSpace(r.Header.Get("X-Agy-Session"))
+	if session == "" || len(session) > 128 {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	if err := g.cfg.Machines.TouchMachine(r.Context(), m.ID, remoteIP(r), r.Header.Get("X-Agy-Client-Version"), time.Now().UTC()); err != nil {
+		writeError(w, http.StatusUnauthorized, "machine is unavailable")
+		return
+	}
+	// proxy.Handler 要求本机 Host，并从相对路径转发到 Cloud Code。所有原始请求头保留，
+	// Authorization 会由 proxy.forward 删除并替换为账号池 token。
+	rr := r.Clone(lease.WithIdentity(r.Context(), lease.Identity{MachineID: m.ID, SessionID: session}))
+	rr.URL.Path, rr.URL.RawPath, rr.URL.RawQuery = splitPath(path)
+	rr.RequestURI = path
+	rr.Host = "127.0.0.1:18121"
+	rr.Header = r.Header.Clone()
+	for _, k := range []string{"Authorization", "X-Agy-Target-Host", "X-Agy-Target-Path", "X-Agy-Session", "X-Agy-Client-Version", "X-Request-ID"} {
+		rr.Header.Del(k)
+	}
+	g.proxy.ServeHTTP(w, rr)
+}
+
+func (g *Gateway) authenticate(r *http.Request) (model.Machine, bool) {
+	const prefix = "Bearer "
+	raw := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(raw, prefix) {
+		return model.Machine{}, false
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(raw, prefix))
+	if !strings.HasPrefix(token, machinePrefix) || len(token) > 256 {
+		return model.Machine{}, false
+	}
+	m, err := g.cfg.Machines.GetMachineByTokenHash(r.Context(), MachineTokenHash(token))
+	return m, err == nil && m.Enabled
+}
+
+// MachineTokenHash 返回机器 token 的不可逆哈希，持久化时使用。
+func MachineTokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// NewMachineToken 生成只应返回一次的机器 token。
+func NewMachineToken() (string, error) {
+	raw, err := randomID(32)
+	if err != nil {
+		return "", err
+	}
+	return machinePrefix + raw, nil
+}
+
+func secureEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func randomID(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func validPath(path string) bool {
+	return path != "" && strings.HasPrefix(path, "/") && !strings.Contains(path, "\\") && !strings.Contains(path, "\x00")
+}
+
+func splitPath(path string) (string, string, string) {
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		return path[:i], "", path[i+1:]
+	}
+	return path, "", ""
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
