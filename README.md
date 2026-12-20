@@ -1,4 +1,41 @@
-# agy-rotate
+<p align="center">
+  <img src="docs/images/logo.svg" alt="agy-rotate Logo" width="112" />
+</p>
+
+<h1 align="center">agy-rotate</h1>
+
+<p align="center">
+  <strong>面向 Google Antigravity CLI 的自托管多账号代理与中心网关</strong>
+  <br />
+  让本机和远程机器都可以用同一个账号池，自动处理额度、换号和流式转发。
+</p>
+
+<p align="center">
+  <a href="https://github.com/riba2534/agy-rotate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/riba2534/agy-rotate/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI" /></a>
+  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27+" /></a>
+  <a href="https://docs.docker.com/compose/"><img src="https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker Compose" /></a>
+  <a href="https://github.com/riba2534/agy-rotate/stargazers"><img src="https://img.shields.io/github/stars/riba2534/agy-rotate?style=for-the-badge&color=f5a623" alt="GitHub Stars" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0F766E?style=for-the-badge" alt="MIT License" /></a>
+</p>
+
+<p align="center">
+  <a href="#agy-rotate-是什么">介绍</a> ·
+  <a href="#功能">功能</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#中心网关">中心网关</a> ·
+  <a href="#工作原理">原理</a> ·
+  <a href="#日常运维">运维</a> ·
+  <a href="#开发">开发</a> ·
+  <a href="docs/troubleshooting.md">排障</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/dashboard-dark.png" alt="agy-rotate 网关控制台" width="900" />
+</p>
+
+---
+
+## agy-rotate 是什么
 
 `agy-rotate` 是 Google Antigravity CLI（`agy`）的多账号代理和中心网关。它把多个已授权账号放进账号池，根据模型分组、额度和上游错误选择账号，并把请求流式转发给 Cloud Code。
 
@@ -8,10 +45,6 @@
 - **中心网关模式**。一台中心机器保存账号池，其他机器安装本地 agent 和 `agy` shim，通过 HTTPS 使用中心账号池。
 
 当前项目只支持合法、合规的 Google 账号和服务使用。请先确认你遵守 Google、Antigravity 和所在组织的条款。
-
-[![CI](https://github.com/riba2534/agy-rotate/actions/workflows/ci.yml/badge.svg)](https://github.com/riba2534/agy-rotate/actions/workflows/ci.yml)
-[![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8)](https://go.dev/)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ![agy-rotate dashboard](docs/images/dashboard-light.png)
 
