@@ -105,7 +105,7 @@ func (s *server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	view, status, err := s.completeLogin(r, claimed, q)
 	st := loginStatus{Done: true}
 	if err != nil {
-		st.Error = publicMessage(err)
+		st.Error = model.PublicMessage(err)
 		s.log.Warn("web: 添加账号失败", "err", err)
 	} else {
 		st.Account = &view

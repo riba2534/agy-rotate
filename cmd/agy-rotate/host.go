@@ -261,7 +261,13 @@ func cmdImport(ctx context.Context, args []string) error {
 	if err := apiCall(ctx, http.MethodPost, "/api/import", items, &res); err != nil {
 		return err
 	}
-	fmt.Printf("已导入 %d 个账号：新增 %d，更新 %d。服务会在后台逐个检查状态和额度，稍后用 agy-rotate status 或看板查看。\n", len(items), res.Added, res.Updated)
+	fmt.Printf("提交 %d 个账号：新增 %d，更新 %d，跳过 %d。\n", len(items), res.Added, res.Updated, len(res.Skipped))
+	for _, s := range res.Skipped {
+		fmt.Printf("  跳过 %s：%s\n", s.Email, s.Reason)
+	}
+	if res.Added+res.Updated > 0 {
+		fmt.Println("服务会在后台逐个检查状态和额度，稍后用 agy-rotate status 或看板查看。")
+	}
 	return nil
 }
 
