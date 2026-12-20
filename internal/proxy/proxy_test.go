@@ -274,18 +274,23 @@ func TestEndpointRejectsBrowserAndForeignHost(t *testing.T) {
 	}
 }
 
-func TestMITMRewritesRequest(t *testing.T) {
+// newMITMHarness 起一个带本地 CA 的代理，返回信任该 CA 的证书池。
+func newMITMHarness(t *testing.T, rot *fakeRotator, upstream http.HandlerFunc) (*harness, *x509.CertPool) {
+	t.Helper()
 	ca, err := certs.LoadOrCreate(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	rot := &fakeRotator{accounts: []string{"a@x"}}
-	h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "data: ok\n\n")
-	}, func(c *Config) { c.CA = ca })
-
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(ca.CertPEM())
+	return newHarness(t, rot, upstream, func(c *Config) { c.CA = ca }), roots
+}
+
+func TestMITMRewritesRequest(t *testing.T) {
+	rot := &fakeRotator{accounts: []string{"a@x"}}
+	h, roots := newMITMHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: ok\n\n")
+	})
 	proxyURL, _ := url.Parse(h.srv.URL)
 	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{RootCAs: roots}, ForceAttemptHTTP2: true}
 	t.Cleanup(tr.CloseIdleConnections)
@@ -346,6 +351,96 @@ func TestMITMRewritesRequest(t *testing.T) {
 		if strings.Contains(logs, secret) {
 			t.Errorf("日志里出现了 %q：%s", secret, logs)
 		}
+	}
+}
+
+// MITM 连接里的请求行写成 opaque 或绝对形式时，不能把池里账号的令牌发到别的主机。
+func TestMITMRejectsNonOriginForm(t *testing.T) {
+	rot := &fakeRotator{accounts: []string{"a@x"}}
+	h, roots := newMITMHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	})
+	// do 在一条新的 MITM 连接里发一个原样的请求行，返回状态码。
+	do := func(requestURI string) int {
+		conn, err := net.Dial("tcp", h.srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		io.WriteString(conn, "CONNECT "+certs.DailyHost+":443 HTTP/1.1\r\nHost: "+certs.DailyHost+":443\r\n\r\n")
+		br := bufio.NewReader(conn)
+		if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != 200 {
+			t.Fatalf("CONNECT 得到 %v %v", resp, err)
+		}
+		tc := tls.Client(conn, &tls.Config{RootCAs: roots, ServerName: certs.DailyHost})
+		io.WriteString(tc, "POST "+requestURI+" HTTP/1.1\r\nHost: "+certs.DailyHost+"\r\nContent-Length: 2\r\n\r\n{}")
+		resp, err := http.ReadResponse(bufio.NewReader(tc), nil)
+		if err != nil {
+			t.Fatalf("%s：%v", requestURI, err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for _, uri := range []string{"https:.evil.example/x", "https:@evil.example/x", "https://evil.example/x"} {
+		if code := do(uri); code != http.StatusBadRequest {
+			t.Errorf("%s：得到 %d，期望 400", uri, code)
+		}
+	}
+	if n := len(h.upstreamReqs()); n != 0 {
+		t.Fatalf("非 origin-form 请求被转发了 %d 次", n)
+	}
+	if code := do("/v1internal:loadCodeAssist"); code != 200 {
+		t.Fatalf("origin-form 请求得到 %d，期望 200", code)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// send 只取下游请求的路径和查询，主机永远来自 UpstreamURL。
+func TestSendKeepsUpstreamHost(t *testing.T) {
+	var hosts []string
+	p := New(Config{Rotator: &fakeRotator{}, Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hosts = append(hosts, r.URL.Host)
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody}, nil
+	})}).(*proxy)
+	upstream, _ := url.Parse(p.cfg.UpstreamURL(certs.DailyHost))
+	for _, raw := range []string{"https:.evil.example/x", "https:@evil.example/x", "//evil.example/x?a=b"} {
+		u, err := url.ParseRequestURI(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &call{p: p, r: &http.Request{Method: "POST", URL: u}, host: certs.DailyHost, upstream: upstream, header: http.Header{}}
+		resp, err := c.send(context.Background(), "tok", "")
+		if err != nil {
+			t.Errorf("%s：%v", raw, err)
+			continue
+		}
+		resp.Body.Close()
+	}
+	for _, h := range hosts {
+		if h != certs.DailyHost {
+			t.Errorf("请求发到了 %s", h)
+		}
+	}
+	if len(hosts) != 3 {
+		t.Errorf("发出了 %d 个请求，期望 3", len(hosts))
+	}
+}
+
+// 声明很大的 Content-Length 只发 1 字节，不能按声明值预分配内存。
+func TestReadRequestBodyCapsPrealloc(t *testing.T) {
+	r := httptest.NewRequest("POST", "/", strings.NewReader("x"))
+	r.ContentLength = maxRequestBody
+	body, _, err := readRequestBody(r)
+	if err != nil || string(body) != "x" {
+		t.Fatalf("得到 %q %v", body, err)
+	}
+	if cap(body) > 2*maxPrealloc {
+		t.Fatalf("按声明的 Content-Length 预分配了 %d 字节", cap(body))
 	}
 }
 
