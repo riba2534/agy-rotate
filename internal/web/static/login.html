@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 agy-rotate</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="login-page">
+  <section class="panel login-panel">
+    <h1>登录 agy-rotate</h1>
+    <form id="login-form">
+      <label>管理员密码<input id="password" type="password" autocomplete="current-password" autofocus required></label>
+      <p id="error" class="alert" hidden></p>
+      <button class="primary" type="submit">登录</button>
+    </form>
+  </section>
+</main>
+<script>
+'use strict';
+const form = document.getElementById('login-form');
+const error = document.getElementById('error');
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  error.hidden = true;
+  try {
+    const res = await fetch('/api/auth/login', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({password: document.getElementById('password').value}) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    location.href = '/';
+  } catch (e) { error.textContent = e.message; error.hidden = false; }
+});
+</script>
+</body>
+</html>

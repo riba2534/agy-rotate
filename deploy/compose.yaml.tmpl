@@ -11,8 +11,11 @@ services:
       AGY_ROTATE_DATA: /data
       AGY_ROTATE_WEB_LISTEN: 0.0.0.0:{{.WebPort}}
       AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:{{.ProxyPort}}
-      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:{{.WebPort}}
+      AGY_ROTATE_PUBLIC_URL: {{.PublicURL}}
       AGY_ROTATE_PROXY_ADDR: 127.0.0.1:{{.ProxyPort}}
+      AGY_ROTATE_REMOTE_ENABLED: {{if .RemoteEnabled}}true{{else}}false{{end}}
+      AGY_ROTATE_SESSION_IDLE: {{.SessionIdle}}
+      AGY_ROTATE_ALLOWED_TARGETS: {{.AllowedTargets}}
       TZ: {{.TZ}}
     ports:
       - "127.0.0.1:{{.WebPort}}:{{.WebPort}}"
