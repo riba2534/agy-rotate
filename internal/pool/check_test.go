@@ -263,7 +263,7 @@ func TestCheckDoesNotOverwriteConcurrentStatusChange(t *testing.T) {
 	got := e.st.account(t, "a@x")
 	eq(t, "保留检查期间改的状态", got.Status, model.StatusValidationRequired)
 	eq(t, "保留状态说明", got.StatusDetail, "streamGenerateContent 返回 HTTP 403")
-	eq(t, "额度照常更新", got.Quota.Groups[0].Buckets[0].Remaining, 0.7)
+	eq(t, "放弃检查结果，额度不变", got.Quota.Groups[0].Buckets[0].Remaining, 1.0)
 	eq(t, "status 事件数", len(e.st.eventsOf(model.EventStatus)), 1)
 }
 
@@ -283,4 +283,64 @@ func TestCheckTemporaryFailureKeepsConcurrentStatus(t *testing.T) {
 	got := e.st.account(t, "a@x")
 	eq(t, "状态", got.Status, model.StatusTOSSuspended)
 	eq(t, "说明不被检查失败覆盖", got.StatusDetail, "streamGenerateContent 返回 HTTP 403")
+}
+
+// startBlockedRecheck 让显式 Recheck 停在额度接口上，返回放行函数（放行后等 Recheck 结束并返回它的错误）。
+func startBlockedRecheck(t *testing.T, e *env, email string) func() error {
+	t.Helper()
+	gate := make(chan struct{})
+	e.api.set(func(f *fakeAPI) { f.quotaGate = gate })
+	done := make(chan error)
+	go func() { done <- e.p.Recheck(context.Background(), email) }()
+	if !eventually(5*time.Second, func() bool { return e.api.quotaCount(email) == 1 }) {
+		t.Fatal("Recheck 没有走到额度接口")
+	}
+	e.api.set(func(f *fakeAPI) { f.quotaGate = nil })
+	return func() error {
+		close(gate)
+		return <-done
+	}
+}
+
+func TestRecheckWinsOverConcurrentUnchangedCheck(t *testing.T) {
+	url := "https://accounts.google.com/verify"
+	a := acct("a@x", nil)
+	a.Status, a.ValidationURL = model.StatusValidationRequired, url
+	e := newEnv(t, []model.Account{a})
+	finish := startBlockedRecheck(t, e, "a@x") // 用户已完成验证：loadCodeAssist 不再给验证链接
+
+	// Recheck 进行中，一个更早开始的自动复查结束：仍看到验证链接，状态没变
+	e.api.set(func(f *fakeAPI) { f.ca["a@x"] = model.CodeAssist{Project: project, ValidationURL: url} })
+	if err := e.p.check(context.Background(), "a@x", checkFull); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "自动复查后状态不变", e.st.account(t, "a@x").Status, model.StatusValidationRequired)
+
+	if err := finish(); err != nil {
+		t.Fatal(err)
+	}
+	got := e.st.account(t, "a@x")
+	eq(t, "显式 Recheck 的结果写入", got.Status, model.StatusActive)
+	eq(t, "清空验证链接", got.ValidationURL, "")
+	if got.Quota == nil {
+		t.Fatal("应写入额度")
+	}
+}
+
+func TestAbandonedCheckKeepsFields(t *testing.T) {
+	url := "https://accounts.google.com/verify"
+	a := acct("a@x", pro(1, 1))
+	a.Status, a.ValidationURL = model.StatusValidationRequired, url
+	e := newEnv(t, []model.Account{a})
+	finish := startBlockedRecheck(t, e, "a@x")
+
+	body := `{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service."}}`
+	e.p.Report(context.Background(), model.Attempt{Email: "a@x", Group: gem, Method: "streamGenerateContent", Status: 403, Body: []byte(body)})
+	if err := finish(); err != nil {
+		t.Fatal(err)
+	}
+	got := e.st.account(t, "a@x")
+	eq(t, "保留外部改的状态", got.Status, model.StatusTOSSuspended)
+	eq(t, "不清空验证链接", got.ValidationURL, url)
+	eq(t, "不覆盖状态说明", got.StatusDetail, "streamGenerateContent 返回 HTTP 403")
 }
