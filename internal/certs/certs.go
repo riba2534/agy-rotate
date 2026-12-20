@@ -13,7 +13,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -51,19 +53,28 @@ type CA struct {
 	leaves map[string]*tls.Certificate
 }
 
-// LoadOrCreate 加载 dir/ca.pem 和 dir/ca.key；两个文件都不存在时生成新的 CA
-// （目录 0700、ca.key 0600、ca.pem 0644）。文件损坏或只剩其中一个时返回错误，不覆盖。
+// LoadOrCreate 加载 dir/ca.pem 和 dir/ca.key，并校验它是本工具生成的受约束 CA（见 ValidatePEM）、
+// 私钥与证书匹配，ca.key 权限过宽时收紧到 0600。两个文件都不存在，或只剩其中一个
+// （上次生成中途中断）时生成新的 CA（目录 0700、ca.key 0600、ca.pem 0644）。
+// 文件损坏或校验不通过时返回错误，不覆盖。
 func LoadOrCreate(dir string) (*CA, error) {
 	certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key")
 	certPEM, certErr := os.ReadFile(certPath)
 	keyPEM, keyErr := os.ReadFile(keyPath)
+	certMissing, keyMissing := errors.Is(certErr, fs.ErrNotExist), errors.Is(keyErr, fs.ErrNotExist)
 	switch {
-	case errors.Is(certErr, fs.ErrNotExist) && errors.Is(keyErr, fs.ErrNotExist):
+	case certMissing && keyMissing:
+		return create(dir, certPath, keyPath)
+	case certMissing && keyErr == nil, keyMissing && certErr == nil:
+		slog.Warn("本地 CA 只剩一个文件（上次生成中途中断），重新生成", "dir", dir)
 		return create(dir, certPath, keyPath)
 	case certErr != nil:
 		return nil, fmt.Errorf("读取 CA 证书：%w", certErr)
 	case keyErr != nil:
 		return nil, fmt.Errorf("读取 CA 私钥：%w", keyErr)
+	}
+	if err := tightenKeyPerm(keyPath); err != nil {
+		return nil, err
 	}
 	ca, err := parse(certPEM, keyPEM)
 	if err != nil {
@@ -72,24 +83,27 @@ func LoadOrCreate(dir string) (*CA, error) {
 	return ca, nil
 }
 
+// tightenKeyPerm 在 ca.key 对组或其他用户可读写时把权限改为 0600。
+func tightenKeyPerm(keyPath string) error {
+	fi, err := os.Stat(keyPath)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Perm()&0o077 == 0 {
+		return nil
+	}
+	if err := os.Chmod(keyPath, 0o600); err != nil {
+		return fmt.Errorf("收紧 CA 私钥权限：%w", err)
+	}
+	return nil
+}
+
 func create(dir, certPath, keyPath string) (*CA, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	tpl := &x509.Certificate{
-		SerialNumber:                randomSerial(),
-		Subject:                     pkix.Name{CommonName: CommonName},
-		NotBefore:                   now.Add(-time.Hour),
-		NotAfter:                    now.AddDate(caValidYears, 0, 0),
-		IsCA:                        true,
-		BasicConstraintsValid:       true,
-		MaxPathLenZero:              true,
-		KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		PermittedDNSDomainsCritical: true,
-		PermittedDNSDomains:         slices.Clone(MITMHosts),
-	}
+	tpl := caTemplate(time.Now())
 	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
 	if err != nil {
 		return nil, err
@@ -115,14 +129,94 @@ func create(dir, certPath, keyPath string) (*CA, error) {
 	return newCA(cert, key, certPEM)
 }
 
-func parse(certPEM, keyPEM []byte) (*CA, error) {
-	cb, _ := pem.Decode(certPEM)
-	if cb == nil || cb.Type != "CERTIFICATE" {
-		return nil, errors.New("ca.pem 不是 PEM 格式的证书")
+// caTemplate 是新 CA 的模板：只能为 MITMHosts 签发服务端证书，不能再签下级 CA。
+func caTemplate(now time.Time) *x509.Certificate {
+	return &x509.Certificate{
+		SerialNumber:                randomSerial(),
+		Subject:                     pkix.Name{CommonName: CommonName},
+		NotBefore:                   now.Add(-time.Hour),
+		NotAfter:                    now.AddDate(caValidYears, 0, 0),
+		IsCA:                        true,
+		BasicConstraintsValid:       true,
+		MaxPathLenZero:              true,
+		KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtKeyUsage:                 []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		PermittedDNSDomainsCritical: true,
+		PermittedDNSDomains:         slices.Clone(MITMHosts),
+		ExcludedIPRanges:            []*net.IPNet{allIPv4, allIPv6},
 	}
-	cert, err := x509.ParseCertificate(cb.Bytes)
+}
+
+// 名称约束排除全部 IP，CA 签出的带 IP SAN 的证书都不被信任。
+var (
+	allIPv4 = &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	allIPv6 = &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
+)
+
+// ValidatePEM 校验 PEM 证书是本工具生成的受约束 CA：名称为 CommonName、未过期、
+// IsCA 且 MaxPathLen 为 0、名称约束标为关键且只允许 MITMHosts、排除全部 IPv4/IPv6、
+// 扩展用途只有 serverAuth。供加入系统信任前检查。
+func ValidatePEM(pemBytes []byte) error {
+	cert, err := parseCertPEM(pemBytes)
 	if err != nil {
-		return nil, fmt.Errorf("解析 ca.pem：%w", err)
+		return err
+	}
+	return validate(cert)
+}
+
+func parseCertPEM(pemBytes []byte) (*x509.Certificate, error) {
+	b, _ := pem.Decode(pemBytes)
+	if b == nil || b.Type != "CERTIFICATE" {
+		return nil, errors.New("不是 PEM 格式的证书")
+	}
+	cert, err := x509.ParseCertificate(b.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("解析证书：%w", err)
+	}
+	return cert, nil
+}
+
+func validate(c *x509.Certificate) error {
+	switch {
+	case c.Subject.CommonName != CommonName:
+		return fmt.Errorf("证书名称是 %q，不是 %q", c.Subject.CommonName, CommonName)
+	case time.Now().After(c.NotAfter):
+		return fmt.Errorf("CA 已于 %s 过期", c.NotAfter.Format(time.DateOnly))
+	case !c.BasicConstraintsValid || !c.IsCA:
+		return errors.New("不是 CA 证书")
+	case c.MaxPathLen != 0 || !c.MaxPathLenZero:
+		return errors.New("CA 没有限制 MaxPathLen 为 0")
+	case !c.PermittedDNSDomainsCritical || !slices.Equal(c.PermittedDNSDomains, MITMHosts):
+		return fmt.Errorf("CA 的名称约束必须标为关键且只允许 %s", strings.Join(MITMHosts, "、"))
+	case !excludesAllIPs(c.ExcludedIPRanges):
+		return errors.New("CA 的名称约束没有排除全部 IP 地址")
+	case !slices.Equal(c.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) || len(c.UnknownExtKeyUsage) > 0:
+		return errors.New("CA 的扩展用途必须只有 serverAuth")
+	}
+	return nil
+}
+
+// excludesAllIPs 判断 ranges 是否同时包含 0.0.0.0/0 和 ::/0。
+func excludesAllIPs(ranges []*net.IPNet) bool {
+	var v4, v6 bool
+	for _, r := range ranges {
+		ones, bits := r.Mask.Size()
+		if ones != 0 || !r.IP.IsUnspecified() {
+			continue
+		}
+		v4 = v4 || bits == 32
+		v6 = v6 || bits == 128
+	}
+	return v4 && v6
+}
+
+func parse(certPEM, keyPEM []byte) (*CA, error) {
+	cert, err := parseCertPEM(certPEM)
+	if err != nil {
+		return nil, fmt.Errorf("ca.pem：%w", err)
+	}
+	if err := validate(cert); err != nil {
+		return nil, fmt.Errorf("ca.pem：%w", err)
 	}
 	kb, _ := pem.Decode(keyPEM)
 	if kb == nil || kb.Type != "EC PRIVATE KEY" {
@@ -132,13 +226,8 @@ func parse(certPEM, keyPEM []byte) (*CA, error) {
 	if err != nil {
 		return nil, fmt.Errorf("解析 ca.key：%w", err)
 	}
-	switch {
-	case !key.PublicKey.Equal(cert.PublicKey):
+	if !key.PublicKey.Equal(cert.PublicKey) {
 		return nil, errors.New("ca.key 与 ca.pem 不匹配")
-	case !cert.IsCA:
-		return nil, errors.New("ca.pem 不是 CA 证书")
-	case time.Now().After(cert.NotAfter):
-		return nil, fmt.Errorf("CA 已于 %s 过期", cert.NotAfter.Format(time.DateOnly))
 	}
 	return newCA(cert, key, certPEM)
 }
@@ -170,7 +259,7 @@ func (ca *CA) Leaf(host string) (*tls.Certificate, error) {
 	tpl := &x509.Certificate{
 		SerialNumber: randomSerial(),
 		Subject:      pkix.Name{CommonName: host},
-		DNSNames:     []string{host},
+		DNSNames:     []string{host}, // 只有 DNS SAN，不带 IP SAN
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(leafValidity),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
