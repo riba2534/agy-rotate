@@ -269,16 +269,6 @@ func (p *Pool) addEvent(kind, email string, g model.Group, detail string) {
 	}
 }
 
-func groupName(g model.Group) string {
-	switch g {
-	case model.GroupGemini:
-		return "Gemini 组"
-	case model.Group3P:
-		return "Claude/GPT 组"
-	}
-	return string(g) + " 组"
-}
-
 func statusText(s model.Status) string {
 	switch s {
 	case model.StatusActive:

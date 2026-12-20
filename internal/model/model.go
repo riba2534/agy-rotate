@@ -18,6 +18,23 @@ const (
 	StatusError              Status = "error"               // 最近一次检查失败（网络、未知错误），会自动重试
 )
 
+// Label 返回状态的中文短名，CLI 和看板共用（前端 app.js 里有同样的一份）。
+func (s Status) Label() string {
+	switch s {
+	case StatusActive:
+		return "可用"
+	case StatusValidationRequired:
+		return "需验证"
+	case StatusTOSSuspended:
+		return "已停用"
+	case StatusReauthRequired:
+		return "需重新授权"
+	case StatusError:
+		return "检查失败"
+	}
+	return string(s)
+}
+
 // Group 是额度分组。Pro 号的额度按组独立计算，每组有 5h 和 weekly 两个窗口。
 type Group string
 
@@ -28,6 +45,17 @@ const (
 
 // Groups 是看板和轮换逻辑处理的全部分组，按展示顺序排列。
 var Groups = []Group{GroupGemini, Group3P}
+
+// Label 返回分组的中文名，例如 "Gemini 组"。
+func (g Group) Label() string {
+	switch g {
+	case GroupGemini:
+		return "Gemini 组"
+	case Group3P:
+		return "Claude/GPT 组"
+	}
+	return string(g) + " 组"
+}
 
 // Bucket 是一个额度窗口。
 type Bucket struct {

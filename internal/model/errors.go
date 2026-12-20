@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // APIError 是 Google 接口返回的非 2xx 错误。Body 是截断后的原始响应体（Google 的错误体不含令牌）。
@@ -25,10 +26,21 @@ func (e *APIError) Error() string {
 	if msg == "" {
 		msg = e.Body
 	}
-	if len(msg) > 300 {
-		msg = msg[:300] + "…"
+	if t := Truncate(msg, 300); len(t) < len(msg) {
+		msg = t + "…"
 	}
 	return fmt.Sprintf("%s: HTTP %d %s %s", e.Op, e.Status, e.Reason, msg)
+}
+
+// Truncate 截到最多 n 字节，不切断 UTF-8 字符。
+func Truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // StatusForError 判断错误是否意味着账号本身不可用，返回对应状态。
@@ -101,10 +113,7 @@ func ParseRetryHint(now time.Time, header http.Header, body []byte) RetryHint {
 		}
 	}
 	if e := decodeRPCError(body); e != nil {
-		h.Message = e.Message
-		if len(h.Message) > 300 {
-			h.Message = h.Message[:300]
-		}
+		h.Message = Truncate(e.Message, 300)
 		if h.Reason == "" && e.Status != "" && e.Status != "RESOURCE_EXHAUSTED" {
 			h.Reason = e.Status
 		}

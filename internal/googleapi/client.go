@@ -16,7 +16,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/riba2534/agy-rotate/internal/model"
 )
@@ -219,7 +218,7 @@ func (c *Client) do(req *http.Request, op string, secrets ...string) ([]byte, er
 // newAPIError 解析两种错误体：OAuth 的 {"error":"invalid_grant","error_description":"..."}，
 // 以及 Google RPC 的 {"error":{"status":...,"message":...,"details":[...]}}（Reason 优先取 ErrorInfo.reason）。
 func newAPIError(op string, status int, body string) *model.APIError {
-	e := &model.APIError{Op: op, Status: status, Body: truncate(body, maxErrorBody)}
+	e := &model.APIError{Op: op, Status: status, Body: model.Truncate(body, maxErrorBody)}
 	var w struct {
 		Error       json.RawMessage `json:"error"`
 		Description string          `json:"error_description"`
@@ -263,15 +262,4 @@ func redact(s string, secrets []string) string {
 		s = strings.ReplaceAll(s, url.QueryEscape(v), redacted)
 	}
 	return s
-}
-
-// truncate 截到最多 n 字节，不切断 UTF-8 字符。
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
 }
