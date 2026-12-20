@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -67,6 +68,26 @@ func TestEnvFileRoundTripEscapesComposeDollars(t *testing.T) {
 	got := readEnvFile(path)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("读回环境变量 = %#v，想要 %#v", got, want)
+	}
+}
+
+func TestServiceURLsUseDeploymentEnvWhenShellIsUnset(t *testing.T) {
+	t.Setenv("AGY_ROTATE_SERVER", "")
+	t.Setenv("AGY_ROTATE_PROXY", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := home + "/.config/agy-rotate-docker/.env"
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("AGY_ROTATE_PUBLIC_URL=https://gateway.example.test\nAGY_ROTATE_PROXY_ADDR=127.0.0.1:18131\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := serverURL(); got != "https://gateway.example.test" {
+		t.Fatalf("serverURL() = %q", got)
+	}
+	if got := proxyAddr(); got != "127.0.0.1:18131" {
+		t.Fatalf("proxyAddr() = %q", got)
 	}
 }
 
