@@ -93,19 +93,27 @@ func TestPickSkipsCooldownUntilExpiry(t *testing.T) {
 	eq(t, "冷却到期后", e.pick(t, gem), "a@x")
 }
 
-func TestPickNonInferenceUsesGeminiCurrent(t *testing.T) {
-	e := newEnv(t, []model.Account{acct("a@x", pro(0.05, 1)), acct("b@x", pro(1, 1))}, "current.gemini", "a@x")
-	l, err := e.p.Pick(context.Background(), "", nil)
+func TestPickNonInferenceIgnoresQuotaAndCooldown(t *testing.T) {
+	// 所有号 Gemini 额度耗尽、当前号还在冷却：loadCodeAssist 等非推理请求照样有号可用
+	e := newEnv(t, []model.Account{acct("c@x", pro(0, 1)), acct("a@x", pro(0, 1)), acct("b@x", pro(0, 0.5))}, "current.gemini", "c@x")
+	ctx := context.Background()
+	e.p.Report(ctx, model.Attempt{Email: "c@x", Group: gem, Status: 429, Body: []byte(retryBody("1h"))})
+	l, err := e.p.Pick(ctx, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	eq(t, "非推理请求不看阈值", l.Email, "a@x")
+	eq(t, "优先 current.gemini", l.Email, "c@x")
 	eq(t, "Project", l.Project, project)
-	eq(t, "AccessToken", l.AccessToken, atPrefix+"a@x#0")
+	eq(t, "AccessToken", l.AccessToken, atPrefix+"c@x#0")
 
-	e.p.SetEnabled(context.Background(), "a@x", false)
-	eq(t, "当前号不可用时按 gemini 选号", e.pick(t, ""), "b@x")
-	eq(t, "current.gemini", e.st.setting("current.gemini"), "b@x")
+	e.p.SetEnabled(ctx, "c@x", false)
+	eq(t, "当前号不可用时选任意候选", e.pick(t, ""), "a@x")
+	eq(t, "exclude 生效", e.pick(t, "", "a@x"), "b@x")
+	eq(t, "不改 current", e.st.setting("current.gemini"), "c@x")
+	eq(t, "不写 switch 事件", len(e.st.eventsOf(model.EventSwitch)), 0)
+	if _, err := e.p.Pick(ctx, "", []string{"a@x", "b@x"}); !errors.Is(err, model.ErrNoAccount) {
+		t.Fatalf("没有候选应返回 ErrNoAccount，得到 %v", err)
+	}
 }
 
 func TestPickSkipsReauthAccount(t *testing.T) {
@@ -243,7 +251,7 @@ func TestReport429WithoutDelayExtendsToReset(t *testing.T) {
 	e.api.set(func(f *fakeAPI) { f.quota["a@x"] = q })
 
 	body := `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`
-	ok := e.p.Report(context.Background(), model.Attempt{Email: "a@x", Method: "loadCodeAssist", Status: 429, Body: []byte(body)})
+	ok := e.p.Report(context.Background(), model.Attempt{Email: "a@x", Group: gem, Method: "streamGenerateContent", Status: 429, Body: []byte(body)})
 	eq(t, "换号", ok, true)
 	c, _ := e.st.cooldown("a@x", gem)
 	if c.Until.IsZero() || c.Until.After(t0.Add(time.Minute)) {
@@ -349,4 +357,68 @@ func TestReportSuccessRefreshesQuotaDebounced(t *testing.T) {
 	e.clk.Advance(time.Second)
 	e.p.Report(ctx, model.Attempt{Email: "a@x", Method: "loadCodeAssist", Status: 200})
 	eq(t, "非推理请求不更新 LastUsedAt", e.st.account(t, "a@x").LastUsedAt, last)
+}
+
+func TestReport5xxIsGlobal(t *testing.T) {
+	e := newEnv(t, []model.Account{acct("a@x", pro(1, 1))})
+	ctx := context.Background()
+	body := `{"error":{"code":503,"message":"The service is currently unavailable.","status":"UNAVAILABLE"}}`
+	for _, st := range []int{503, 500, 502} {
+		ok := e.p.Report(ctx, model.Attempt{Email: "a@x", Group: gem, Method: "streamGenerateContent", Status: st, Body: []byte(body)})
+		eq(t, "5xx 不换号", ok, false)
+	}
+	e.p.tasks.Wait()
+	if _, found := e.st.cooldown("a@x", gem); found {
+		t.Fatal("5xx 不应冷却")
+	}
+	eq(t, "状态不变", e.st.account(t, "a@x").Status, model.StatusActive)
+	eq(t, "不查额度", e.api.quotaCount("a@x"), 0)
+	eq(t, "不写事件", len(e.st.events), 0)
+	eq(t, "仍记请求", len(e.st.requests), 3)
+}
+
+func TestReportNonInferenceDoesNotCooldown(t *testing.T) {
+	e := newEnv(t, []model.Account{acct("a@x", pro(1, 1))})
+	ctx := context.Background()
+	for st, want := range map[int]bool{429: true, 401: true, 503: false} {
+		ok := e.p.Report(ctx, model.Attempt{Email: "a@x", Method: "recordCodeAssistMetrics", Status: st, Body: []byte(`{}`)})
+		eq(t, "非推理请求的返回值", ok, want)
+	}
+	e.p.tasks.Wait()
+	for _, g := range model.Groups {
+		if _, found := e.st.cooldown("a@x", g); found {
+			t.Fatalf("非推理请求不应冷却 %s 组", g)
+		}
+	}
+	eq(t, "不查额度", e.api.quotaCount("a@x"), 0)
+	eq(t, "不写冷却事件", len(e.st.eventsOf(model.EventCooldown)), 0)
+}
+
+func TestRepeated429WithoutHintWritesOneEvent(t *testing.T) {
+	e := newEnv(t, []model.Account{acct("a@x", pro(1, 1))})
+	ctx := context.Background()
+	hit := model.Attempt{Email: "a@x", Group: gem, Method: "streamGenerateContent", Status: 429, Body: []byte(`{}`)}
+	e.p.Report(ctx, hit)
+	e.p.tasks.Wait()
+	e.clk.Advance(10 * time.Second)
+	e.p.Report(ctx, hit)
+	e.p.tasks.Wait()
+	c, _ := e.st.cooldown("a@x", gem)
+	eq(t, "冷却按规则延长", c.Until, t0.Add(70*time.Second))
+	eq(t, "冷却事件数", len(e.st.eventsOf(model.EventCooldown)), 1)
+
+	e.clk.Advance(2 * time.Minute) // 冷却到期后再 429 照常写事件
+	e.p.Report(ctx, hit)
+	e.p.tasks.Wait()
+	eq(t, "到期后的冷却事件数", len(e.st.eventsOf(model.EventCooldown)), 2)
+}
+
+func TestMarkUsedLeavesCheckedAtToCheck(t *testing.T) {
+	e := newEnv(t, []model.Account{acct("a@x", pro(1, 1))})
+	e.p.shutdown() // 后台任务不再启动：刷新排上了但不会执行
+	e.clk.Advance(2 * time.Minute)
+	e.p.Report(context.Background(), model.Attempt{Email: "a@x", Group: gem, Method: "streamGenerateContent", Status: 200})
+	got := e.st.account(t, "a@x")
+	eq(t, "LastUsedAt", got.LastUsedAt, t0.Add(2*time.Minute))
+	eq(t, "刷新没执行时 CheckedAt 不变", got.CheckedAt, t0)
 }

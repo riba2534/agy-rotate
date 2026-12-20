@@ -236,6 +236,7 @@ type fakeAPI struct {
 	quotas      map[string]int
 	quota       map[string]*model.Quota // 没配置时返回满额 Pro 额度
 	quotaErr    map[string]error
+	quotaGate   chan struct{} // 非 nil 时 QuotaSummary 阻塞到它关闭
 }
 
 func newFakeAPI(clk *clock) *fakeAPI {
@@ -285,8 +286,14 @@ func (f *fakeAPI) LoadCodeAssist(_ context.Context, at string) (model.CodeAssist
 func (f *fakeAPI) QuotaSummary(_ context.Context, at, proj string) (model.Quota, error) {
 	email := emailOfAT(at)
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.quotas[email]++
+	gate := f.quotaGate
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if err := f.quotaErr[email]; err != nil {
 		return model.Quota{}, err
 	}
