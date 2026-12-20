@@ -1,38 +1,244 @@
-# agy-rotate
+<p align="center">
+  <img src="docs/images/logo.svg" alt="agy-rotate Logo" width="128" />
+</p>
 
-Google Antigravity CLI（`agy`）的多账号池。多个 Pro 账号共用一个本地代理：每个请求由代理换上池里某个账号的令牌，某个账号的额度快用完、被限流或失效时自动换到下一个号，使用时不用重新登录，也感觉不到换号。Web 看板显示每个账号的状态和剩余额度。
+<h1 align="center">agy-rotate</h1>
 
-## 工作原理
+<p align="center">
+  <strong>Google Antigravity CLI 的多账号池：额度快用完时自动换号，用的时候感觉不到</strong>
+  <br />
+  多个 Pro 账号共用一个本地代理，每个请求换上池里合适账号的令牌；Web 看板实时显示每个号的剩余额度。
+</p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Go-1.27-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27" />
+  <img src="https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker Compose" />
+  <img src="https://img.shields.io/badge/SQLite-pure%20Go-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite（纯 Go）" />
+  <img src="https://img.shields.io/badge/Antigravity-CLI-4285F4?style=for-the-badge&logo=google&logoColor=white" alt="Antigravity CLI" />
+  <img src="https://img.shields.io/badge/Platform-macOS-111827?style=for-the-badge&logo=apple&logoColor=white" alt="macOS" />
+</p>
+
+<p align="center">
+  <a href="#agy-rotate-是什么">介绍</a> ·
+  <a href="#功能总览">功能</a> ·
+  <a href="#系统架构">架构</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#换号规则">换号规则</a> ·
+  <a href="#命令行">命令行</a> ·
+  <a href="#配置">配置</a> ·
+  <a href="#安全设计">安全</a> ·
+  <a href="#常见问题">常见问题</a> ·
+  <a href="#开发与测试">开发</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png" />
+    <img src="docs/images/dashboard-light.png" alt="agy-rotate 看板：两个额度分组的当前账号、每个号四个额度窗口的剩余比例和重置时间、冷却倒计时、最近换号事件" width="880" />
+  </picture>
+  <br />
+  <sub>看板截图（演示数据）</sub>
+</p>
+
+---
+
+## agy-rotate 是什么
+
+Google Antigravity CLI（`agy`）一次只能登录一个账号。手里有好几个 Google AI Pro 号时，一个号的额度用完就得退出、换号、重新登录，正在进行的对话也会被打断。
+
+agy-rotate 把这些号放进一个**账号池**，在本机起一个代理：`agy` 发出的每个模型请求都经过代理，由代理换上池里某个账号的令牌再发给 Google。当前号的额度快用完、被限流或失效时，代理自动换到下一个号，额度用尽的请求直接用新号重发。`agy` 自己登录的账号保持不变，你照常使用 `agy` 和 `agy acp`，不用重新登录，也感觉不到换号。
+
+服务用 Docker Compose 常驻在本机，自带一个 Web 看板，显示每个号的状态、剩余额度、冷却和最近的换号记录。
+
+### 为什么用 agy-rotate
+
+- **授权一次，长期可用** — 每个号只在浏览器里授权一次，之后由服务自己刷新令牌。
+- **换号不打断对话** — 对话上下文由 `agy` 随每个请求发送，换号只换令牌和请求里的 project 字段；额度用尽的请求自动换号重发，同一个会话照常继续。
+- **两个额度分组分开选号** — Pro 号的 Gemini 额度和 Claude/GPT 额度分开计算，两组各有自己的当前号，一组用完不影响另一组。
+- **剩余额度一目了然** — 每个号 4 个额度窗口的剩余比例、重置时间、冷却倒计时都在看板上。
+- **服务停了也不影响使用** — 包装脚本每次先探测代理，服务不在线就直接运行原版 `agy`。
+- **令牌不出本机** — 令牌只存在本地 SQLite，不写日志、不出现在任何接口响应里；本地 CA 只能给 cloudcode-pa 的两个 Google 域名签证书。
+
+## 功能总览
+
+| 模块 | 主要能力 |
+|---|---|
+| **换号** | Gemini 组、Claude/GPT 组各有一个当前号；剩余降到阈值（默认 10%）及以下时切到剩余最多的号；所有号都不高于阈值时继续用当前号，直到用完 |
+| **重发** | 429 按上游给的恢复时间冷却该号，立刻用别的号重发同一个请求；401 先刷新令牌再试；要求人工验证、违反服务条款的号自动移出轮换 |
+| **额度** | 每个号两组 × 两个窗口（5 小时、每周）的剩余比例和重置时间；用过的号最多每分钟刷新一次，其余每 30 分钟刷新一次 |
+| **看板** | 当前号、额度进度条、冷却倒计时、24 小时请求数、最近事件；手动设为当前、禁用、重新检查、刷新额度、调整阈值；不可用账号默认折叠；跟随系统深色模式 |
+| **接入** | ACP 模式用 `--cloud_code_endpoint` 直连代理，不需要证书；终端模式用 `HTTPS_PROXY`，加一张带名称约束的本地 CA |
+| **包装** | `~/.local/bin/agy` 包装脚本：服务在线自动接入代理，不在线回退原版 `agy`，设置 `AGY_ROTATE_BYPASS` 临时绕过 |
+| **账号** | 在看板或命令行发起浏览器 OAuth 授权；批量导入 `agy` 凭据文件；添加或导入时写备注；启用、禁用、删除 |
+| **部署** | 一个 Go 静态二进制（纯 Go SQLite，不需要 CGO）；Docker Compose 运行，端口只发布到 127.0.0.1 |
+
+## 系统架构
+
+```mermaid
+flowchart TB
+    subgraph Host["你的电脑"]
+        Agy["agy（终端模式）<br/>agy acp（编辑器、Agent 客户端）"]
+        Shim["包装脚本 ~/.local/bin/agy<br/>服务在线才接入，不在线直接运行原版"]
+        Browser["浏览器"]
+        Agy --> Shim
+    end
+
+    subgraph Svc["agy-rotate 容器（Docker Compose）"]
+        Proxy["代理 127.0.0.1:18121<br/>按模型分组选号、换令牌、失败重发"]
+        Web["看板 127.0.0.1:18120<br/>额度、冷却、换号记录"]
+        Pool[("账号池（SQLite）<br/>选号、冷却、额度轮询")]
+        Proxy <--> Pool
+        Web <--> Pool
+    end
+
+    Shim -->|"ACP：--cloud_code_endpoint<br/>终端：HTTPS_PROXY + 本地 CA"| Proxy
+    Browser --> Web
+
+    Proxy -->|"换上池里账号的令牌"| CC["Google Cloud Code<br/>Gemini、Claude、GPT"]
+    Proxy -.->|"其他域名原样转发<br/>（agy 自己的令牌）"| Other["aicode.googleapis.com 等"]
+    Pool -->|"刷新令牌、查询额度"| Google["Google OAuth<br/>额度接口"]
 ```
-agy（终端模式）  ── HTTPS_PROXY ──┐
-agy acp（ACP 模式）── --cloud_code_endpoint ──┤
-                                    ▼
-                    agy-rotate 代理 127.0.0.1:18121
-                    · 只拦截 daily-cloudcode-pa / cloudcode-pa，其余域名原样转发
-                    · 按请求选账号，替换 Authorization
-                    · 401 刷新令牌后重发；429 换号重发
-                                    │
-                    账号池（SQLite）── 后台查询额度、刷新令牌
-                                    │
-                    看板 http://127.0.0.1:18120
+
+一次请求遇到额度用尽时，代理在 `agy` 看不到的地方完成换号和重发：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as agy
+    participant P as agy-rotate 代理
+    participant Pool as 账号池
+    participant G as Google Cloud Code
+    A->>P: 生成请求（模型 claude-opus-…）
+    P->>Pool: 取 Claude/GPT 组的当前号
+    Pool-->>P: P04 的令牌
+    P->>G: 用 P04 发送
+    G-->>P: 429 额度用尽，2 小时后恢复
+    P->>Pool: 回报 429
+    Note over Pool: P04 的 Claude/GPT 组冷却 2 小时
+    P->>Pool: 重新取号（排除 P04）
+    Note over Pool: 当前号改为剩余最多的 P03
+    Pool-->>P: P03 的令牌
+    P->>G: 用 P03 重发同一个请求
+    G-->>P: 200 流式响应
+    P-->>A: 原样流式返回
 ```
 
-- **两个额度分组**：Pro 号的额度分“Gemini 组”和“Claude/GPT 组”，每组有 5 小时和每周两个窗口。代理按请求里的模型判断分组，两个分组各自有一个当前账号。
-- **换号规则**：当前账号该组剩余（两个窗口取较小值）低于阈值（默认 10%）时，换到剩余最多的账号；所有账号都低于阈值时继续用当前账号，直到用完。上游返回 429 时按它给的等待时间冷却该账号，并立即用别的账号重发同一个请求；没给等待时间的 429 先冷却 60 秒，再查一次额度确定恢复时间。服务端容量不足（与账号无关）时不换号。
-- **额度刷新**：推理请求成功后最多每分钟刷新一次该账号的额度；其余账号每 30 分钟刷新一次；要求人工验证的账号每 6 小时复查一次。
-- **终端模式**用本地 CA 做 TLS 中间人。CA 带名称约束，只能为 `daily-cloudcode-pa.googleapis.com` 和 `cloudcode-pa.googleapis.com` 签发证书，签别的域名会被系统拒绝。**ACP 模式**不需要 CA。
+## 快速开始
 
-## 安装（本机 Docker Compose）
+需要 **Docker**（Compose v2）、**Go 1.27+**，并且本机已经安装、登录过 `agy`。`setup` 会从 `agy` 程序里探测 OAuth client secret，也可以用环境变量 `AGY_ROTATE_CLIENT_SECRET` 直接提供。目前只在 macOS 上验证过；终端模式的 CA 信任（`ca trust`）用的是 macOS 钥匙串。
 
-需要 Go 1.27+ 和 Docker。本机已经安装并登录过 `agy`（用来探测 OAuth client secret）。
+### 1. 部署服务
 
 ```bash
-make install                 # 安装宿主机 CLI 到 $(go env GOPATH)/bin/agy-rotate
-agy-rotate setup             # 生成 ~/.config/agy-rotate-docker：compose.yaml、.env（0600）、data/
-make deploy                  # 构建镜像 agy-rotate:local 并启动服务
-agy-rotate doctor            # 检查服务、代理、CA 信任、包装脚本
+git clone git@github.com:riba2534/agy-rotate.git && cd agy-rotate
+make install        # 安装宿主机 CLI 到 $(go env GOPATH)/bin/agy-rotate
+agy-rotate setup    # 生成 ~/.config/agy-rotate-docker：compose.yaml、.env（0600）、data/
+make deploy         # 构建镜像 agy-rotate:local 并启动服务
 ```
+
+### 2. 添加账号
+
+| 方式 | 操作 |
+|---|---|
+| 看板 | 打开 [http://127.0.0.1:18120](http://127.0.0.1:18120)，点「添加账号」，在浏览器里登录 Google 并授权 |
+| 命令行 | `agy-rotate login --hint 邮箱 --note 备注` |
+| 批量导入 | `agy-rotate import [参数] <目录>`，目录下是 `accounts/<邮箱>.token.json`（`agy` 凭据文件格式）；`--notes`、`--exclude`、`--only` 要写在目录前面 |
+
+被 Google 要求人工验证的号会显示为「需验证」，看板上有「去验证」链接（没看到链接时先点一次「重新检查」获取）。在手机或浏览器上完成验证后点「重新检查」，账号就会恢复为可用，不需要重新授权。
+
+### 3. 接入 agy
+
+```bash
+agy-rotate shim install   # 生成 ~/.local/bin/agy，PATH 里要排在原版 agy 前面
+agy-rotate ca trust       # 可选：开启终端模式，macOS 会弹出系统密码框
+agy-rotate doctor         # 检查服务、代理、CA 信任和包装脚本
+```
+
+之后照常使用 `agy`：
+
+| 用法 | 怎么接入代理 | 需要信任 CA |
+|---|---|---|
+| `agy acp`（编辑器、Agent 客户端） | 包装脚本自动加 `--cloud_code_endpoint http://127.0.0.1:18121` | 不需要 |
+| `agy`（终端交互） | 包装脚本设置 `HTTPS_PROXY`，代理只解开两个 cloudcode-pa 域名的 TLS 来换令牌 | 需要；`ca trust` 成功后，默认位置的包装脚本自动切到这个模式 |
+
+`agy` 自己登录的账号保持不变，只用于两个 cloudcode-pa 域名以外的请求（例如 `aicode.googleapis.com` 的配置拉取）；模型请求一律使用池里的账号。
+
+### 4. 更新
+
+```bash
+git pull && make install && make deploy
+```
+
+账号库在 `~/.config/agy-rotate-docker/data/`，重建容器不会丢数据。
+
+## 换号规则
+
+### 两个额度分组
+
+Pro 号的额度分两组，每组有 5 小时和每周两个窗口，一组的剩余取两个窗口中较小的那个。代理按请求里的模型名判断分组：
+
+| 分组 | 模型 | 额度窗口 |
+|---|---|---|
+| Gemini 组 | `gemini-*` 以及其他模型 | `gemini-5h`、`gemini-weekly` |
+| Claude/GPT 组 | `claude-*`、`gpt-*` | `3p-5h`、`3p-weekly` |
+
+### 什么时候换号
+
+- 当前号该组剩余降到阈值及以下时，切到剩余最多的可用号。阈值默认 10%，可以在看板上改（0–90%）。
+- 所有号都不高于阈值时，继续用当前号，直到用完。
+- 在看板上点「设为当前」可以手动指定。
+
+### 上游返回错误时
+
+| 上游响应 | 处理 |
+|---|---|
+| 429，带恢复时间（`RetryInfo`、`quotaResetDelay`、`Retry-After` 等） | 该号该组冷却到恢复时间，立刻用别的号重发同一个请求 |
+| 429，没有恢复时间 | 先冷却 60 秒并换号重发，再查一次额度；该组确实用尽时把冷却延长到窗口重置 |
+| 429，服务端容量不足 | 与账号无关，不换号，原样返回 |
+| 401 | 强制刷新令牌，用同一个号重发一次；仍是 401 就冷却 5 分钟并换号 |
+| 403 要求人工验证、违反服务条款 | 标记为「需验证」「已停用」，移出轮换并换号重发 |
+| 网络错误 | 换一个号重试一次 |
+| 503 等 5xx | 上游的全局问题，不换号、不冷却，原样返回 |
+
+一个请求最多换 12 轮账号（401 后用同一个号的那次重发不计入）；累计有两个号返回没有恢复时间的 429 时停止重发；响应已经开始流式返回后不再重发。不消耗额度的请求（例如 `loadCodeAssist`）遇到 429 直接换号重试，遇到 401 先刷新令牌用同一个号重发、仍失败再换号，都不触发冷却。
+
+### 额度刷新
+
+| 时机 | 刷新方式 |
+|---|---|
+| 推理请求成功后 | 该号最多每分钟刷新一次 |
+| 后台轮询 | 每个可用号每 30 分钟一次；用尽的窗口过了重置时间后，下一轮（每分钟一轮）就刷新 |
+| 「需验证」「检查失败」的号 | 每 6 小时自动复查一次 |
+
+### 账号状态
+
+| 状态 | 含义 | 处理 |
+|---|---|---|
+| 可用 | 参与轮换 | — |
+| 需验证 | Google 要求人工验证（手机扫码、自拍） | 打开验证链接完成后点「重新检查」 |
+| 需重新授权 | refresh_token 失效 | 重新添加这个账号 |
+| 已停用 | 因违反服务条款被停用 | 不会自动恢复；在看板上点「重新检查」或重新添加这个账号 |
+| 检查失败 | 连续 3 次检查遇到网络等临时错误 | 自动重试 |
+| 已禁用 | 在看板上手动禁用 | 在看板上启用 |
+
+## 命令行
+
+| 命令 | 说明 |
+|---|---|
+| `agy-rotate serve` | 运行代理、看板和额度轮询（Docker 镜像的默认命令） |
+| `agy-rotate setup` | 生成部署目录，探测 client secret；可选 `--dir`、`--image`、`--tz`（时区默认 `Asia/Singapore`） |
+| `agy-rotate login` | 在浏览器里授权一个新账号；`--hint` 预填邮箱，`--note` 写备注，`--no-open` 只打印链接 |
+| `agy-rotate import [参数] <目录>` | 批量导入 `agy` 凭据文件；`--notes` 备注文件，`--exclude`、`--only` 按邮箱筛选，参数写在目录前面 |
+| `agy-rotate status` | 列出账号状态和四个额度窗口；`--all` 包括不可用的号 |
+| `agy-rotate ca trust` | 把本地 CA 加入 macOS 登录钥匙串并信任；`ca untrust` 撤销 |
+| `agy-rotate shim install` | 安装 `~/.local/bin/agy` 包装脚本；`shim uninstall` 卸载 |
+| `agy-rotate doctor` | 检查服务、代理、CA 信任和包装脚本 |
+| `agy-rotate healthcheck` | 检查本机服务是否健康（容器健康检查用） |
+| `agy-rotate version` | 打印版本 |
+
+## 配置
+
+### 部署目录
 
 所有部署文件都在 `~/.config/agy-rotate-docker/`：
 
@@ -43,67 +249,70 @@ agy-rotate doctor            # 检查服务、代理、CA 信任、包装脚本
 | `data/agy-rotate.db` | 账号库，含 refresh_token（0600） |
 | `data/ca.pem`、`data/ca.key` | 本地 CA 证书和私钥（私钥 0600） |
 
-升级：在仓库里 `git pull && make deploy`。
+### 环境变量
 
-## 添加账号
+服务端（`compose.yaml` 已经设置好，一般不用改；容器内监听 0.0.0.0，宿主机只把端口发布到 127.0.0.1）：
 
-- **看板**：打开 http://127.0.0.1:18120 ，点“添加账号”，在浏览器里登录 Google 并授权。
-- **命令行**：`agy-rotate login --hint 邮箱 --note 备注`。
-- **批量导入**已有凭据：`agy-rotate import [--notes 备注.json] [--exclude 邮箱,…] <目录>`，目录下是 `accounts/<邮箱>.token.json`（agy 凭据文件格式）。
-
-被 Google 要求人工验证的账号会显示为“需验证”，看板上有“去验证”链接；在手机或浏览器上完成验证后点“重新检查”，账号会恢复为可用。
-
-## 接入 agy
-
-```bash
-agy-rotate shim install      # 生成 ~/.local/bin/agy（PATH 需排在原版 agy 前面）
-agy-rotate ca trust          # 终端模式需要：把本地 CA 加入登录钥匙串（会弹出系统密码框）
-```
-
-包装脚本的行为：
-
-- 服务在线时：`agy acp …` 自动加 `--cloud_code_endpoint http://127.0.0.1:18121`；CA 已受信任时，终端模式的 `agy` 自动设置 `HTTPS_PROXY`。
-- 服务不在线、或设置了 `AGY_ROTATE_BYPASS=1` 时，直接运行原版 agy。
-
-agy 自己登录的账号保持不变，只用于 `aicode.googleapis.com` 的配置拉取；对话请求一律使用池里的账号。
-
-## 命令
-
-| 命令 | 说明 |
-|---|---|
-| `serve` | 运行代理、看板和后台轮询（容器默认命令） |
-| `setup` | 生成部署目录，探测 client secret |
-| `status [--all]` | 列出账号状态和四个额度窗口 |
-| `login` / `import` | 添加账号 |
-| `ca trust` / `ca untrust` | 管理本地 CA 的系统信任（macOS） |
-| `shim install` / `shim uninstall` | 管理 agy 包装脚本 |
-| `doctor` | 诊断 |
-
-环境变量 `AGY_ROTATE_SERVER`（默认 `http://127.0.0.1:18120`）、`AGY_ROTATE_PROXY`（默认 `127.0.0.1:18121`）指定宿主机命令连接的服务。
-
-## 账号状态
-
-| 状态 | 含义 | 处理 |
+| 变量 | 用途 | compose 里的值 |
 |---|---|---|
-| 可用 | 参与轮换 | - |
-| 需验证 | Google 要求人工验证（手机扫码、自拍） | 打开验证链接完成后点“重新检查” |
-| 需重新授权 | refresh_token 失效 | 重新添加账号 |
-| 已停用 | 因违反服务条款被停用 | - |
-| 检查失败 | 连续 3 次检查遇到网络等临时错误 | 自动重试 |
-| 已禁用 | 在看板上手动禁用 | 看板上启用 |
+| `AGY_ROTATE_DATA` | 数据目录（账号库、CA） | `/data`（挂载 `./data`） |
+| `AGY_ROTATE_WEB_LISTEN` | 看板监听地址 | `0.0.0.0:18120` |
+| `AGY_ROTATE_PROXY_LISTEN` | 代理监听地址 | `0.0.0.0:18121` |
+| `AGY_ROTATE_PUBLIC_URL` | 浏览器访问看板的地址，OAuth 回调基于它 | `http://127.0.0.1:18120` |
+| `AGY_ROTATE_PROXY_ADDR` | 看板接入说明里显示的代理地址 | `127.0.0.1:18121` |
+| `AGY_ROTATE_CLIENT_SECRET` | `agy` 的 OAuth client secret | 来自 `.env`，由 `setup` 探测写入 |
 
-## 安全
+直接运行 `agy-rotate serve`（不用 Docker）时，两个监听地址默认是 `127.0.0.1:18120` 和 `127.0.0.1:18121`，数据目录默认是 `~/.config/agy-rotate-docker/data`。
 
-- 令牌只保存在 `data/agy-rotate.db`，不写日志、不出现在任何接口响应里。
-- 看板和代理只监听 127.0.0.1。看板校验 Host 头（防 DNS rebinding），改状态的接口要求自定义请求头 `X-Agy-Rotate: 1`（防跨站请求）。代理拒绝带 `Origin`、`Sec-Fetch-*` 头的请求，网页无法借本地代理消耗额度。
-- 本地 CA 只能签发两个 cloudcode-pa 域名的证书，私钥只在 `data/` 里。`agy-rotate ca untrust` 可以撤销信任。
+宿主机：
 
-## 开发
+| 变量 | 用途 | 默认值 |
+|---|---|---|
+| `AGY_ROTATE_SERVER` | CLI 连接的看板地址 | `http://127.0.0.1:18120` |
+| `AGY_ROTATE_PROXY` | CLI 使用的代理地址，`shim install` 时写进包装脚本 | `127.0.0.1:18121` |
+| `AGY_ROTATE_BYPASS` | 设为任意非空值（如 `1`）时，本次运行不走代理，直接用原版 `agy` | 空 |
+
+## 安全设计
+
+- **令牌只在本地**：refresh_token 和 access token 只保存在 `data/agy-rotate.db`（文件 0600、目录 0700），不写日志、不出现在任何接口响应里；上游错误信息先脱敏再记录。
+- **只监听本机**：看板和代理只发布到 127.0.0.1。看板校验 Host 头，防止 DNS rebinding；修改状态的接口要求请求头 `X-Agy-Rotate: 1`，防止跨站请求；OAuth 回调由一次性 state 和 PKCE 保护。
+- **网页无法借用代理**：代理拒绝带 `Origin`、`Sec-Fetch-*` 头的请求，浏览器里的网页不能通过本地代理消耗额度。
+- **只拦截两个域名**：代理只解开 `daily-cloudcode-pa.googleapis.com` 和 `cloudcode-pa.googleapis.com` 的 TLS，其他域名原样转发。
+- **受限的本地 CA**：CA 带关键名称约束，只允许上面两个域名（及其子域名），并排除所有 IP 地址；私钥只在 `data/` 里。`agy-rotate ca untrust` 一条命令撤销信任。
+- **密钥不进仓库**：OAuth client secret 在 `setup` 时从本机的 `agy` 探测（也可以用环境变量提供），只写进 `.env`（0600）。
+
+## 常见问题
+
+**会影响 `agy` 自己登录的账号吗？** 不会。代理不碰那个账号，它只用于两个 cloudcode-pa 域名以外的请求（例如 `aicode.googleapis.com` 的配置拉取）；模型请求一律换成池里账号的令牌。
+
+**服务停了，`agy` 还能用吗？** 能。包装脚本每次启动先探测代理（1 秒超时），不在线就直接运行原版 `agy`。
+
+**换号后对话上下文会丢吗？** 不会。上下文由 `agy` 随每个请求发送，换号只换令牌和请求里的 project 字段，对话内容原样转发。实测同一个 ACP 会话中途换号，模型仍然记得前几轮的内容。
+
+**为什么终端模式要信任证书，ACP 模式不用？** `agy acp` 支持 `--cloud_code_endpoint`，请求直接发给本机代理；终端模式只能通过 `HTTPS_PROXY`，代理要解开 TLS 才能换令牌。
+
+**账号显示「需验证」怎么办？** 在看板上展开「不可用账号」，点「去验证」（没有这个链接时先点一次「重新检查」），在手机或浏览器上完成 Google 的验证，再回来点「重新检查」。
+
+**怎么临时不走代理、或者完全卸载？** 临时绕过用 `AGY_ROTATE_BYPASS=1 agy …`。完全卸载依次运行 `agy-rotate shim uninstall`、`agy-rotate ca untrust`，再停掉 `~/.config/agy-rotate-docker` 里的服务。
+
+## 开发与测试
 
 ```bash
 make test     # go test -race ./...
 make vet      # gofmt + go vet
-make build    # bin/agy-rotate
+make build    # 输出 bin/agy-rotate
+make image    # 构建镜像 agy-rotate:local
 ```
 
-目录：`cmd/agy-rotate`（CLI 与接线）、`internal/model`（共享类型与纯函数）、`internal/googleapi`（OAuth 与 Cloud Code 接口）、`internal/store`（SQLite）、`internal/pool`（选号、冷却、额度轮询）、`internal/proxy` 与 `internal/certs`（代理与本地 CA）、`internal/web`（看板）、`deploy/`（compose 与包装脚本模板）。
+| 目录 | 内容 |
+|---|---|
+| `cmd/agy-rotate` | CLI 入口：`serve` 的组件接线和宿主机命令 |
+| `internal/model` | 共享类型、额度分组、上游错误分类 |
+| `internal/googleapi` | OAuth、`loadCodeAssist`、额度查询、client secret 探测 |
+| `internal/store` | SQLite 存储与迁移 |
+| `internal/pool` | 选号、冷却、额度轮询、账号管理 |
+| `internal/proxy` | 代理：TLS 中间人、endpoint 模式、换号重发 |
+| `internal/certs` | 本地 CA 与叶子证书 |
+| `internal/web` | 看板页面与 API |
+| `internal/fsutil` | 原子写文件 |
+| `deploy` | `compose.yaml` 与包装脚本模板 |
