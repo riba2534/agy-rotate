@@ -4,6 +4,7 @@ package deploy
 import (
 	"bytes"
 	_ "embed"
+	"strconv"
 	"strings"
 	"text/template"
 )
@@ -16,10 +17,14 @@ var shimTmpl string
 
 // ComposeParams 是 compose.yaml 模板参数。
 type ComposeParams struct {
-	Image     string // 例如 agy-rotate:local
-	WebPort   int    // 看板端口，宿主和容器相同
-	ProxyPort int    // 代理端口，宿主和容器相同
-	TZ        string
+	Image          string // 例如 agy-rotate:local
+	WebPort        int    // 看板端口，宿主和容器相同
+	ProxyPort      int    // 代理端口，宿主和容器相同
+	TZ             string
+	PublicURL      string // 远程管理后台和网关的公开地址，空时使用本机地址
+	RemoteEnabled  bool
+	SessionIdle    string
+	AllowedTargets string
 }
 
 // ShimParams 是 agy 包装脚本模板参数。
@@ -52,7 +57,18 @@ func ParseShim(script []byte) (p ShimParams, ok bool) {
 }
 
 // Compose 渲染 compose.yaml。
-func Compose(p ComposeParams) (string, error) { return render(composeTmpl, p) }
+func Compose(p ComposeParams) (string, error) {
+	if p.PublicURL == "" {
+		p.PublicURL = "http://127.0.0.1:" + strconv.Itoa(p.WebPort)
+	}
+	if p.SessionIdle == "" {
+		p.SessionIdle = "30m"
+	}
+	if p.AllowedTargets == "" {
+		p.AllowedTargets = "daily-cloudcode-pa.googleapis.com"
+	}
+	return render(composeTmpl, p)
+}
 
 // Shim 渲染 agy 包装脚本。
 func Shim(p ShimParams) (string, error) { return render(shimTmpl, p) }
