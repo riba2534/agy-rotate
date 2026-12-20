@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -170,5 +171,46 @@ func TestClassifyHTTPOnlyTrusts403(t *testing.T) {
 	}
 	if _, ok := StatusForError(&APIError{Status: 400, Body: "TOS_VIOLATION"}); ok {
 		t.Fatal("StatusForError 不应把 400 判定为账号问题")
+	}
+}
+
+func TestCodeAssistIsPaid(t *testing.T) {
+	cases := []struct {
+		ca   CodeAssist
+		want bool
+	}{
+		{CodeAssist{PaidTierID: "g1-pro-tier", PaidTier: "Google AI Pro"}, true},
+		{CodeAssist{PaidTierID: "g1-ultra-tier", PaidTier: "Google AI Ultra"}, true},
+		{CodeAssist{PaidTierID: "g1-ultra-tier", PaidTier: "g1-ultra-tier"}, true}, // 只有 ID 时名称回落为 ID
+		{CodeAssist{PaidTierID: "g1-pro-tier", PaidTier: "Google AI Pro · Trial"}, false},
+		{CodeAssist{PaidTierID: "g1-pro-tier", PaidTier: "google ai pro (trial)"}, false},
+		{CodeAssist{TierID: "free-tier", TierName: "Antigravity"}, false},
+		{CodeAssist{}, false},
+	}
+	for _, c := range cases {
+		if got := c.ca.IsPaid(); got != c.want {
+			t.Errorf("%+v.IsPaid() = %v，期望 %v", c.ca, got, c.want)
+		}
+	}
+}
+
+func TestErrNotPaidIsInvalid(t *testing.T) {
+	err := fmt.Errorf("%w，这个号的订阅是「免费」", ErrNotPaid)
+	if !errors.Is(err, ErrNotPaid) || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ErrNotPaid 应同时满足 errors.Is(ErrNotPaid) 和 errors.Is(ErrInvalid)：%v", err)
+	}
+	if errors.Is(ErrInvalid, ErrNotPaid) {
+		t.Fatal("ErrInvalid 不应被当成 ErrNotPaid")
+	}
+}
+
+func TestPublicMessageStripsUpstreamBody(t *testing.T) {
+	ae := &APIError{Op: "token", Status: 400, Reason: "invalid_grant", Body: `{"raw":"upstream"}`}
+	msg := PublicMessage(fmt.Errorf("刷新令牌失败：%w", ae))
+	if strings.Contains(msg, "upstream") || !strings.Contains(msg, "invalid_grant") || !strings.HasPrefix(msg, "刷新令牌失败：") {
+		t.Fatalf("PublicMessage = %q", msg)
+	}
+	if got := PublicMessage(errors.New("普通错误")); got != "普通错误" {
+		t.Fatalf("非 APIError 应原样返回，得到 %q", got)
 	}
 }

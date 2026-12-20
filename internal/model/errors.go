@@ -173,3 +173,23 @@ func decodeRPCError(body []byte) *rpcError {
 	}
 	return nil
 }
+
+// PublicMessage 是给浏览器或 CLI 看的错误说明。错误链里有 *APIError 时，去掉其中上游的原始响应体，
+// 只保留操作、状态码、原因和 message；完整错误只进日志。其余错误都是本进程生成的说明，原样返回。
+func PublicMessage(err error) string {
+	msg := err.Error()
+	if ae, ok := errors.AsType[*APIError](err); ok && ae.Body != "" {
+		safe := *ae
+		safe.Body = ""
+		msg = strings.Replace(msg, ae.Error(), strings.TrimSpace(safe.Error()), 1)
+	}
+	return msg
+}
+
+// ErrNotPaid 表示账号没有付费订阅（试用版或免费号），账号池不接受。errors.Is(err, ErrInvalid) 同样成立。
+var ErrNotPaid error = notPaidError{}
+
+type notPaidError struct{}
+
+func (notPaidError) Error() string        { return "账号池只接受付费 Pro" }
+func (notPaidError) Is(target error) bool { return target == ErrInvalid }

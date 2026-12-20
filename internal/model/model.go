@@ -4,6 +4,7 @@ package model
 
 import (
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -159,8 +160,15 @@ type CodeAssist struct {
 	Project       string
 	TierID        string
 	TierName      string
-	PaidTier      string
+	PaidTierID    string // 付费订阅 ID，例如 g1-pro-tier；免费号为空
+	PaidTier      string // 付费订阅名称，例如 "Google AI Pro"、"Google AI Pro · Trial"
 	ValidationURL string // 非空表示账号被要求人工验证
+}
+
+// IsPaid 报告账号是否有付费订阅（Google AI Pro、Ultra 等）。免费号和试用版返回 false：
+// 试用版与付费版的订阅 ID 相同（都是 g1-pro-tier），只能靠名称里的 "Trial" 区分。
+func (c CodeAssist) IsPaid() bool {
+	return c.PaidTierID != "" && !strings.Contains(strings.ToLower(c.PaidTier), "trial")
 }
 
 // ImportItem 是批量导入的一条账号（看板 API 与 CLI import 共用）。
@@ -174,8 +182,15 @@ type ImportItem struct {
 
 // ImportResult 是批量导入的结果。
 type ImportResult struct {
-	Added   int `json:"added"`
-	Updated int `json:"updated"`
+	Added   int          `json:"added"`
+	Updated int          `json:"updated"`
+	Skipped []ImportSkip `json:"skipped,omitempty"` // 没有导入的账号：非付费 Pro，或订阅检查失败
+}
+
+// ImportSkip 是一条没有导入的账号及原因。
+type ImportSkip struct {
+	Email  string `json:"email"`
+	Reason string `json:"reason"`
 }
 
 // Lease 是账号池为一次上游尝试分配的账号。

@@ -280,7 +280,7 @@ func (f *fakeAPI) LoadCodeAssist(_ context.Context, at string) (model.CodeAssist
 	if ca, ok := f.ca[email]; ok {
 		return ca, nil
 	}
-	return model.CodeAssist{Project: project, TierID: "g1-pro-tier", TierName: "Gemini Code Assist Pro"}, nil
+	return model.CodeAssist{Project: project, TierID: "g1-pro-tier", TierName: "Gemini Code Assist Pro", PaidTierID: "g1-pro-tier", PaidTier: "Google AI Pro"}, nil
 }
 
 func (f *fakeAPI) QuotaSummary(_ context.Context, at, proj string) (model.Quota, error) {
