@@ -1,11 +1,13 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -351,13 +353,16 @@ func TestControllerErrors(t *testing.T) {
 	cases := []struct {
 		err  error
 		code int
+		warn bool // 是否记告警日志
 	}{
-		{fmt.Errorf("pool: %w", model.ErrNotFound), http.StatusNotFound},
-		{&model.APIError{Op: "retrieveUserQuotaSummary", Status: 500, Message: "boom"}, http.StatusBadGateway},
-		{errors.New("磁盘满了"), http.StatusInternalServerError},
+		{fmt.Errorf("pool: %w", model.ErrNotFound), http.StatusNotFound, false},
+		{fmt.Errorf("%w: 账号邮箱为空", model.ErrInvalid), http.StatusBadRequest, false},
+		{&model.APIError{Op: "retrieveUserQuotaSummary", Status: 500, Message: "boom"}, http.StatusBadGateway, true},
+		{errors.New("磁盘满了"), http.StatusInternalServerError, true},
 	}
 	for _, c := range cases {
-		e := newEnv(t, nil)
+		var logs bytes.Buffer
+		e := newEnv(t, func(cfg *Config) { cfg.Log = slog.New(slog.NewTextHandler(&logs, nil)) })
 		e.ctl.err = c.err
 		for _, rt := range mutatingRoutes {
 			rec := e.do(rt.method, rt.path, rt.body, true)
@@ -372,6 +377,53 @@ func TestControllerErrors(t *testing.T) {
 		if rec := e.do("GET", "/api/state", "", false); rec.Code != c.code {
 			t.Errorf("%v：/api/state 状态码 %d", c.err, rec.Code)
 		}
+		if warned := strings.Contains(logs.String(), "level=WARN"); warned != c.warn {
+			t.Errorf("%v：告警日志 = %v，期望 %v\n%s", c.err, warned, c.warn, logs.String())
+		}
+	}
+}
+
+// TestImportInvalidIsBadRequest 是回归测试：Controller 用 ErrInvalid 报参数错误时回 400 和中文说明，而不是 500。
+func TestImportInvalidIsBadRequest(t *testing.T) {
+	e := newEnv(t, nil)
+	e.ctl.err = fmt.Errorf("%w: 账号邮箱为空", model.ErrInvalid)
+	rec := e.do("POST", "/api/import", `[{"email":"","refreshToken":"x"}]`, true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 %d，期望 400：%s", rec.Code, rec.Body.String())
+	}
+	if got := decode[map[string]string](t, rec)["error"]; !strings.Contains(got, "账号邮箱为空") {
+		t.Fatalf("错误说明 %q", got)
+	}
+}
+
+// TestUpstreamBodyNotExposed 检查上游原始响应体只进日志，不出现在返回给浏览器的错误里。
+func TestUpstreamBodyNotExposed(t *testing.T) {
+	const rawBody = "<html>upstream-raw-body</html>"
+	upstream := &model.APIError{Op: "loadCodeAssist", Status: 500, Reason: "INTERNAL", Body: rawBody}
+
+	var logs bytes.Buffer
+	e := newEnv(t, func(cfg *Config) { cfg.Log = slog.New(slog.NewTextHandler(&logs, nil)) })
+	e.ctl.err = fmt.Errorf("检查 a@example.com 失败：%w", upstream)
+	rec := e.do("POST", "/api/accounts/a@example.com/recheck", "", true)
+	got := decode[map[string]string](t, rec)["error"]
+	if rec.Code != http.StatusBadGateway || strings.Contains(got, "upstream-raw-body") {
+		t.Fatalf("%d %q", rec.Code, got)
+	}
+	if want := "检查 a@example.com 失败：loadCodeAssist: HTTP 500 INTERNAL"; got != want {
+		t.Fatalf("错误说明 %q，期望 %q", got, want)
+	}
+	if !strings.Contains(logs.String(), "upstream-raw-body") {
+		t.Fatalf("日志里没有完整错误：%s", logs.String())
+	}
+
+	// 添加账号时换码失败：回调页和轮询结果都不能带原始响应体。
+	e = newEnv(t, nil)
+	e.oauth.err = &model.APIError{Op: "token", Status: 400, Reason: "invalid_request", Body: rawBody}
+	state, _ := e.startLogin(t, `{}`)
+	page := e.callback("state=" + url.QueryEscape(state) + "&code=x").Body.String()
+	_, st := e.loginStatus(t, state)
+	if strings.Contains(page, "upstream-raw-body") || strings.Contains(st.Error, "upstream-raw-body") || !strings.Contains(st.Error, "HTTP 400 invalid_request") {
+		t.Fatalf("回调页或轮询结果带了原始响应体：%q\n%s", st.Error, page)
 	}
 }
 
