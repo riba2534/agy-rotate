@@ -236,7 +236,6 @@ type fakeAPI struct {
 	quotas      map[string]int
 	quota       map[string]*model.Quota // 没配置时返回满额 Pro 额度
 	quotaErr    map[string]error
-	quotaTokens []string // QuotaSummary 收到的 access token
 }
 
 func newFakeAPI(clk *clock) *fakeAPI {
@@ -288,7 +287,6 @@ func (f *fakeAPI) QuotaSummary(_ context.Context, at, proj string) (model.Quota,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.quotas[email]++
-	f.quotaTokens = append(f.quotaTokens, at)
 	if err := f.quotaErr[email]; err != nil {
 		return model.Quota{}, err
 	}
@@ -403,12 +401,6 @@ func (e *env) lastDetail(kind string) string {
 		return ""
 	}
 	return evs[len(evs)-1].Detail
-}
-
-func (e *env) account(email string) model.Account {
-	e.p.mu.Lock()
-	defer e.p.mu.Unlock()
-	return *e.p.accounts[email]
 }
 
 // eventually 轮询 cond 直到为真或超时，只用于等后台 goroutine。
