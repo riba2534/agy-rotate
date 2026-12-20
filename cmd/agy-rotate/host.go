@@ -426,6 +426,17 @@ func cmdCA(ctx context.Context, args []string) error {
 	if len(args) != 1 || (args[0] != "trust" && args[0] != "untrust") {
 		return errors.New("用法：agy-rotate ca trust|untrust")
 	}
+	if args[0] == "untrust" {
+		return caUntrust(ctx)
+	}
+	return caTrust(ctx)
+}
+
+func loginKeychain() string {
+	return filepath.Join(homeDir(), "Library", "Keychains", "login.keychain-db")
+}
+
+func caTrust(ctx context.Context) error {
 	pemBytes, err := fetchCAPEM(ctx)
 	if err != nil {
 		return err
@@ -434,6 +445,10 @@ func cmdCA(ctx context.Context, args []string) error {
 		fmt.Println("当前系统不是 macOS，请手动把下面的证书加入系统信任（Debian/Ubuntu：复制到 /usr/local/share/ca-certificates/agy-rotate.crt 后运行 sudo update-ca-certificates）：")
 		fmt.Print(string(pemBytes))
 		return nil
+	}
+	current, err := pemSHA1(pemBytes)
+	if err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp("", "agy-rotate-ca-*.pem")
 	if err != nil {
@@ -445,37 +460,46 @@ func cmdCA(ctx context.Context, args []string) error {
 		return err
 	}
 	tmp.Close()
-	keychain := filepath.Join(homeDir(), "Library", "Keychains", "login.keychain-db")
-	current, err := pemSHA1(pemBytes)
-	if err != nil {
-		return err
-	}
 
-	if args[0] == "untrust" {
-		_ = runInteractive("security", "remove-trusted-cert", tmp.Name())
-		for _, h := range keychainCAHashes() {
-			_ = exec.Command("security", "delete-certificate", "-Z", h, keychain).Run()
-		}
-		fmt.Println("已移除本地 CA 的信任；终端模式的 agy 将不再走代理（ACP 模式不受影响）")
-		return refreshShimMode(ctx)
-	}
-
-	// 删掉以前生成的同名旧 CA，避免旧私钥仍被信任。
+	// 删掉以前生成的同名旧 CA 及其信任设置，避免旧私钥仍被信任。
 	for _, h := range keychainCAHashes() {
-		if h != current {
-			if err := exec.Command("security", "delete-certificate", "-Z", h, keychain).Run(); err == nil {
-				fmt.Println("已删除旧的 agy-rotate CA：", h)
-			}
+		if h == current {
+			continue
 		}
+		if err := runInteractive("security", "delete-certificate", "-t", "-Z", h, loginKeychain()); err != nil {
+			return fmt.Errorf("删除旧的 agy-rotate CA %s 失败：%w", h, err)
+		}
+		fmt.Println("已删除旧的 agy-rotate CA：", h)
 	}
 	fmt.Println("即将把本地 CA 加入登录钥匙串并信任（只对 cloudcode-pa 两个域名有效），macOS 会弹出密码框……")
-	if err := runInteractive("security", "add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain, tmp.Name()); err != nil {
+	if err := runInteractive("security", "add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", loginKeychain(), tmp.Name()); err != nil {
 		return fmt.Errorf("添加信任失败：%w", err)
 	}
 	if err := checkCATrust(ctx, proxyAddr()); err != nil {
 		return fmt.Errorf("已添加信任，但通过代理握手仍失败：%w", err)
 	}
 	fmt.Println("CA 已受信任，通过代理访问 daily-cloudcode-pa 的 TLS 握手成功")
+	return refreshShimMode(ctx)
+}
+
+// caUntrust 从登录钥匙串删除所有 agy-rotate CA 及其信任设置，不需要服务在线。
+func caUntrust(ctx context.Context) error {
+	if runtime.GOOS != "darwin" {
+		fmt.Println("当前系统不是 macOS，请手动从系统信任里删除 agy-rotate CA（Debian/Ubuntu：删除 /usr/local/share/ca-certificates/agy-rotate.crt 后运行 sudo update-ca-certificates --fresh）")
+		return nil
+	}
+	hashes := keychainCAHashes()
+	if len(hashes) == 0 {
+		fmt.Println("钥匙串里没有 agy-rotate CA")
+		return refreshShimMode(ctx)
+	}
+	for _, h := range hashes {
+		// -t 同时删除这张证书的用户信任设置，macOS 可能弹出密码框。
+		if err := runInteractive("security", "delete-certificate", "-t", "-Z", h, loginKeychain()); err != nil {
+			return fmt.Errorf("删除 agy-rotate CA %s 失败：%w", h, err)
+		}
+	}
+	fmt.Printf("已删除 %d 张 agy-rotate CA 及其信任设置；终端模式的 agy 不再走代理（ACP 模式不受影响）\n", len(hashes))
 	return refreshShimMode(ctx)
 }
 

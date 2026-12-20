@@ -6,7 +6,7 @@ REAL_AGY={{shq .RealAgy}}
 PROXY={{shq .ProxyAddr}}
 TERMINAL_MODE={{shq .TerminalMode}}
 
-if [ -z "$AGY_ROTATE_BYPASS" ] && curl -fsS -m 1 -o /dev/null "http://$PROXY/healthz" 2>/dev/null; then
+if [ -z "$AGY_ROTATE_BYPASS" ] && curl -fsS -m 1 --noproxy '*' -o /dev/null "http://$PROXY/healthz" 2>/dev/null; then
   if [ "$1" = "acp" ]; then
     shift
     case " $* " in
