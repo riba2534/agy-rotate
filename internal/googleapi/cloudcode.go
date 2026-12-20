@@ -36,10 +36,11 @@ func (c *Client) LoadCodeAssist(ctx context.Context, accessToken string) (model.
 		return model.CodeAssist{}, fmt.Errorf("%s: 解析响应：%w", method, err)
 	}
 	ca := model.CodeAssist{
-		Project:  projectID(r.Project),
-		TierID:   r.CurrentTier.ID,
-		TierName: r.CurrentTier.Name,
-		PaidTier: cmp.Or(r.PaidTier.Name, r.PaidTier.ID),
+		Project:    projectID(r.Project),
+		TierID:     r.CurrentTier.ID,
+		TierName:   r.CurrentTier.Name,
+		PaidTierID: r.PaidTier.ID,
+		PaidTier:   cmp.Or(r.PaidTier.Name, r.PaidTier.ID),
 	}
 	for _, t := range r.IneligibleTiers {
 		if t.ReasonCode == "VALIDATION_REQUIRED" && t.ValidationURL != "" {

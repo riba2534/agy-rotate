@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/riba2534/agy-rotate/internal/model"
@@ -103,11 +104,15 @@ func (p *Pool) view(a *model.Account, counts map[string]model.RequestCount, now 
 }
 
 // AddAccount 用授权得到的令牌新增或更新账号，同步做一次 Recheck。
+// 账号必须有付费订阅：试用版、免费号返回 ErrNotPaid，订阅查不到时返回错误，都不写入账号池。
 // Recheck 失败不算添加失败，结果体现在返回的状态里。
 func (p *Pool) AddAccount(ctx context.Context, tok model.OAuthToken, note string) (model.AccountView, error) {
 	item := model.ImportItem{
 		Email: tok.Email, RefreshToken: tok.RefreshToken,
 		AccessToken: tok.AccessToken, AccessExpiry: tok.Expiry, Note: note,
+	}
+	if err := p.checkPaid(ctx, &item); err != nil {
+		return model.AccountView{}, err
 	}
 	emails, res, err := p.upsert([]model.ImportItem{item})
 	if err != nil {
@@ -136,19 +141,118 @@ func (p *Pool) AddAccount(ctx context.Context, tok model.OAuthToken, note string
 	return p.view(a, counts, now), nil
 }
 
-// Import 批量新增或更新账号，本身立即返回；复查在后台串行进行，不会恢复 tos_suspended 的号。
+// Import 批量新增或更新账号。先按邮箱并发检查订阅，非付费 Pro 和检查失败的账号不导入，原因放在 Skipped 里；
+// 其余条目写入后立即返回，复查在后台串行进行，不会恢复 tos_suspended 的号。
 func (p *Pool) Import(ctx context.Context, items []model.ImportItem) (model.ImportResult, error) {
-	emails, res, err := p.upsert(slices.Clone(items))
-	if err != nil || len(emails) == 0 {
+	kept, skipped := p.filterPaid(ctx, slices.Clone(items))
+	emails, res, err := p.upsert(kept)
+	res.Skipped = skipped
+	if err != nil || len(emails) == 0 && len(skipped) == 0 {
 		return res, err
 	}
-	p.addEvent(model.EventAccount, "", "", fmt.Sprintf("导入账号：新增 %d 个，更新 %d 个", res.Added, res.Updated))
+	detail := fmt.Sprintf("导入账号：新增 %d 个，更新 %d 个", res.Added, res.Updated)
+	if len(skipped) > 0 {
+		detail += fmt.Sprintf("，跳过 %d 个（非付费 Pro 或订阅检查失败）", len(skipped))
+	}
+	p.addEvent(model.EventAccount, "", "", detail)
 	jobs := make([]job, len(emails))
 	for i, e := range emails {
 		jobs[i] = job{e, checkFull}
 	}
 	p.goTask(func(ctx context.Context) { p.serial(ctx, jobs) })
 	return res, nil
+}
+
+// importCheckParallel 是导入时同时检查订阅的账号数。
+const importCheckParallel = 6
+
+// filterPaid 按邮箱并发检查订阅，去掉非付费 Pro 和检查失败的账号，返回保留的条目和跳过原因。
+// 同一邮箱只查一次，用它第一条带令牌的条目；查到的新令牌写回那一条。
+func (p *Pool) filterPaid(ctx context.Context, items []model.ImportItem) ([]model.ImportItem, []model.ImportSkip) {
+	norm := func(e string) string { return strings.ToLower(strings.TrimSpace(e)) }
+	hasToken := func(it model.ImportItem) bool { return it.RefreshToken != "" || it.AccessToken != "" }
+	first := map[string]int{}
+	var order []string
+	for i, it := range items {
+		e := norm(it.Email)
+		j, ok := first[e]
+		switch {
+		case !ok:
+			first[e] = i
+			order = append(order, e)
+		case !hasToken(items[j]) && hasToken(it):
+			first[e] = i
+		}
+	}
+	errs := make([]error, len(order))
+	sem := make(chan struct{}, importCheckParallel)
+	var wg sync.WaitGroup
+	for k, e := range order {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			errs[k] = p.checkPaid(ctx, &items[first[e]])
+		})
+	}
+	wg.Wait()
+	bad := map[string]bool{}
+	var skipped []model.ImportSkip
+	for k, e := range order {
+		if errs[k] != nil {
+			bad[e] = true
+			skipped = append(skipped, model.ImportSkip{Email: e, Reason: model.PublicMessage(errs[k])})
+		}
+	}
+	kept := make([]model.ImportItem, 0, len(items))
+	for _, it := range items {
+		if !bad[norm(it.Email)] {
+			kept = append(kept, it)
+		}
+	}
+	return kept, skipped
+}
+
+// checkPaid 确认条目对应的账号有付费订阅，试用版、免费号返回 ErrNotPaid。换到的新令牌写回条目。
+// 条目没有邮箱、或新账号没有任何令牌时返回 nil，交给 upsert 按原规则报错。
+func (p *Pool) checkPaid(ctx context.Context, it *model.ImportItem) error {
+	email := strings.ToLower(strings.TrimSpace(it.Email))
+	if email == "" {
+		return nil
+	}
+	var at string
+	switch {
+	case it.AccessToken != "" && it.AccessExpiry.Sub(p.now()) > tokenMinTTL:
+		at = it.AccessToken
+	case it.RefreshToken != "":
+		tok, err := p.api.Refresh(ctx, it.RefreshToken)
+		if err != nil {
+			return fmt.Errorf("刷新令牌失败：%w", err)
+		}
+		at = tok.AccessToken
+		it.AccessToken, it.AccessExpiry = tok.AccessToken, tok.Expiry
+		if tok.RefreshToken != "" {
+			it.RefreshToken = tok.RefreshToken
+		}
+	default:
+		p.mu.Lock()
+		_, exists := p.accounts[email]
+		p.mu.Unlock()
+		if !exists {
+			return nil
+		}
+		var err error
+		if at, err = p.Token(ctx, email, false); err != nil {
+			return fmt.Errorf("获取令牌失败：%w", err)
+		}
+	}
+	ca, err := p.api.LoadCodeAssist(ctx, at)
+	if err != nil {
+		return fmt.Errorf("查询订阅失败：%w", err)
+	}
+	if !ca.IsPaid() {
+		return fmt.Errorf("%w，这个号的订阅是「%s」", model.ErrNotPaid, cmp.Or(ca.PaidTier, "免费"))
+	}
+	return nil
 }
 
 // upsert 规范化、校验并合并一批条目，写穿 Store，按输入顺序返回去重后的邮箱。

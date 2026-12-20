@@ -193,7 +193,7 @@ func TestAddAccountNewAndMerge(t *testing.T) {
 	eq(t, "启用", v.Enabled, true)
 	eq(t, "状态", v.Status, model.StatusActive)
 	eq(t, "备注", v.Note, "P20 印度")
-	eq(t, "同步 Recheck", e.api.loadCount("new@x"), 1)
+	eq(t, "先查订阅，再同步 Recheck", e.api.loadCount("new@x"), 2)
 	if v.Quota == nil {
 		t.Fatal("Recheck 后应有额度")
 	}
@@ -212,7 +212,7 @@ func TestAddAccountNewAndMerge(t *testing.T) {
 	eq(t, "保留备注", got.Note, "P20 印度")
 	eq(t, "保留禁用状态", got.Enabled, false)
 	eq(t, "CreatedAt 不变", got.CreatedAt, t0)
-	eq(t, "再次 Recheck", e.api.loadCount("new@x"), 2)
+	eq(t, "再次查订阅并 Recheck", e.api.loadCount("new@x"), 4)
 	eq(t, "事件", e.lastDetail(model.EventAccount), "更新账号 new@x 的授权")
 
 	if _, err := e.p.AddAccount(ctx, model.OAuthToken{Email: "x@x", AccessToken: "t"}, ""); err == nil {
@@ -225,7 +225,7 @@ func TestAddAccountNewAndMerge(t *testing.T) {
 
 func TestAddAccountRecheckFailureStillAdds(t *testing.T) {
 	e := newEnv(t, nil)
-	e.api.set(func(f *fakeAPI) { f.caErr["a@x"] = errTemp })
+	e.api.set(func(f *fakeAPI) { f.quotaErr["a@x"] = errTemp })
 	tok := model.OAuthToken{Email: "a@x", RefreshToken: rtPrefix + "a@x", AccessToken: atPrefix + "a@x#0", Expiry: t0.Add(time.Hour)}
 	v, err := e.p.AddAccount(context.Background(), tok, "")
 	if err != nil {
@@ -250,7 +250,9 @@ func TestImport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eq(t, "结果", res, model.ImportResult{Added: 2, Updated: 2})
+	eq(t, "新增", res.Added, 2)
+	eq(t, "更新", res.Updated, 2)
+	eq(t, "没有跳过", len(res.Skipped), 0)
 	eq(t, "不改调用方的切片", items[0].Email, "A@x")
 	got := e.st.account(t, "old@x")
 	eq(t, "更新 refresh_token", got.RefreshToken, rtPrefix+"old@x#new")
@@ -262,8 +264,9 @@ func TestImport(t *testing.T) {
 
 	e.p.tasks.Wait()
 	for _, email := range []string{"a@x", "old@x", "b@x"} {
-		eq(t, email+" 后台 Recheck", e.api.loadCount(email), 1)
+		eq(t, email+" 导入时查订阅一次，后台 Recheck 一次", e.api.loadCount(email), 2)
 	}
+	eq(t, "导入时换到的 access token 后台直接用", e.api.refreshCount("a@x"), 1)
 	eq(t, "导入的 access token 直接可用", e.api.refreshCount("b@x"), 0)
 
 	_, err = e.p.Import(ctx, []model.ImportItem{{Email: "c@x", RefreshToken: "r"}, {Email: "d@x"}})
@@ -275,6 +278,94 @@ func TestImport(t *testing.T) {
 	}
 	if _, err := e.p.Import(ctx, []model.ImportItem{{Email: " ", RefreshToken: "r"}}); err == nil {
 		t.Fatal("邮箱为空应报错")
+	}
+}
+
+func TestAddAccountRequiresPaidPlan(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	e.api.set(func(f *fakeAPI) {
+		f.ca["trial@x"] = model.CodeAssist{Project: project, PaidTierID: "g1-pro-tier", PaidTier: "Google AI Pro · Trial"}
+		f.ca["free@x"] = model.CodeAssist{Project: project, TierID: "free-tier"}
+		f.ca["ultra@x"] = model.CodeAssist{Project: project, PaidTierID: "g1-ultra-tier", PaidTier: "Google AI Ultra"}
+		f.caErr["down@x"] = errTemp
+	})
+	tok := func(email string) model.OAuthToken {
+		return model.OAuthToken{Email: email, RefreshToken: rtPrefix + email, AccessToken: atPrefix + email + "#0", Expiry: t0.Add(time.Hour)}
+	}
+	for _, c := range []struct{ email, plan string }{{"trial@x", "Google AI Pro · Trial"}, {"free@x", "免费"}} {
+		_, err := e.p.AddAccount(ctx, tok(c.email), "")
+		if !errors.Is(err, model.ErrNotPaid) || !errors.Is(err, model.ErrInvalid) {
+			t.Fatalf("%s 应返回 ErrNotPaid（也是 ErrInvalid），得到 %v", c.email, err)
+		}
+		if !strings.Contains(err.Error(), c.plan) {
+			t.Fatalf("错误里应写明订阅「%s」：%v", c.plan, err)
+		}
+		if _, err := e.st.GetAccount(ctx, c.email); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("%s 不应写入账号池", c.email)
+		}
+	}
+	_, err := e.p.AddAccount(ctx, tok("down@x"), "")
+	if err == nil || errors.Is(err, model.ErrInvalid) {
+		t.Fatalf("订阅查询失败应返回非 ErrInvalid 的错误，得到 %v", err)
+	}
+	if _, err := e.st.GetAccount(ctx, "down@x"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatal("订阅查不到时不应写入账号池")
+	}
+	if _, err := e.p.AddAccount(ctx, tok("ultra@x"), ""); err != nil {
+		t.Fatalf("Ultra 是付费订阅，应能添加：%v", err)
+	}
+}
+
+func TestImportSkipsNonPaid(t *testing.T) {
+	old := acct("old@x", pro(1, 1))
+	e := newEnv(t, []model.Account{old})
+	ctx := context.Background()
+	e.api.set(func(f *fakeAPI) {
+		f.ca["trial@x"] = model.CodeAssist{Project: project, PaidTierID: "g1-pro-tier", PaidTier: "Google AI Pro · Trial"}
+		f.ca["free@x"] = model.CodeAssist{Project: project}
+		f.refreshErr["bad@x"] = &model.APIError{Op: "token", Status: 400, Reason: "invalid_grant", Body: `{"secret":"raw"}`}
+		f.newRT["rot@x"] = rtPrefix + "rot@x#rotated"
+	})
+	res, err := e.p.Import(ctx, []model.ImportItem{
+		{Email: "paid@x", RefreshToken: rtPrefix + "paid@x"},
+		{Email: "Trial@x", RefreshToken: rtPrefix + "trial@x"},
+		{Email: "free@x", RefreshToken: rtPrefix + "free@x"},
+		{Email: "bad@x", RefreshToken: rtPrefix + "bad@x"},
+		{Email: "trial@x", Note: "同一邮箱的后续条目也跳过"},
+		{Email: "old@x", Note: "已有账号只改备注，用池里的令牌查订阅"},
+		{Email: "rot@x", RefreshToken: rtPrefix + "rot@x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "新增", res.Added, 2)
+	eq(t, "更新", res.Updated, 1)
+	var got []string
+	for _, s := range res.Skipped {
+		got = append(got, s.Email)
+	}
+	eq(t, "跳过的账号", strings.Join(got, ","), "trial@x,free@x,bad@x")
+	if !strings.Contains(res.Skipped[0].Reason, "Google AI Pro · Trial") || !strings.Contains(res.Skipped[1].Reason, "免费") {
+		t.Fatalf("跳过原因应写明订阅：%+v", res.Skipped)
+	}
+	if !strings.Contains(res.Skipped[2].Reason, "invalid_grant") || strings.Contains(res.Skipped[2].Reason, "raw") {
+		t.Fatalf("刷新失败的原因应保留错误码、去掉上游原始响应体：%q", res.Skipped[2].Reason)
+	}
+	for _, email := range []string{"trial@x", "free@x", "bad@x"} {
+		if _, err := e.st.GetAccount(ctx, email); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("%s 不应写入账号池", email)
+		}
+	}
+	eq(t, "已有账号的备注", e.st.account(t, "old@x").Note, "已有账号只改备注，用池里的令牌查订阅")
+	eq(t, "查订阅时换到的新 refresh_token 写入账号池", e.st.account(t, "rot@x").RefreshToken, rtPrefix+"rot@x#rotated")
+	eq(t, "事件", e.lastDetail(model.EventAccount), "导入账号：新增 2 个，更新 1 个，跳过 3 个（非付费 Pro 或订阅检查失败）")
+	e.p.tasks.Wait()
+
+	// 整批都不是付费 Pro：不报错，只返回跳过原因
+	res, err = e.p.Import(ctx, []model.ImportItem{{Email: "free@x", RefreshToken: rtPrefix + "free@x"}})
+	if err != nil || res.Added+res.Updated != 0 || len(res.Skipped) != 1 {
+		t.Fatalf("整批跳过时应返回空结果和 1 条跳过原因：%+v %v", res, err)
 	}
 }
 

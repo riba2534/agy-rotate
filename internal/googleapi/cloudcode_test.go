@@ -46,12 +46,19 @@ func TestLoadCodeAssist(t *testing.T) {
 		{
 			name: "project 是字符串",
 			resp: `{"cloudaicompanionProject":"proj-a","currentTier":{"id":"standard-tier","name":"Gemini Code Assist"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`,
-			want: model.CodeAssist{Project: "proj-a", TierID: "standard-tier", TierName: "Gemini Code Assist", PaidTier: "Google AI Pro"},
+			want: model.CodeAssist{Project: "proj-a", TierID: "standard-tier", TierName: "Gemini Code Assist", PaidTierID: "g1-pro-tier", PaidTier: "Google AI Pro"},
 		},
 		{
 			name: "project 是对象，paidTier 只有 id",
 			resp: `{"cloudaicompanionProject":{"id":"proj-b","name":"x"},"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-ultra-tier"}}`,
-			want: model.CodeAssist{Project: "proj-b", TierID: "free-tier", PaidTier: "g1-ultra-tier"},
+			want: model.CodeAssist{Project: "proj-b", TierID: "free-tier", PaidTierID: "g1-ultra-tier", PaidTier: "g1-ultra-tier"},
+		},
+		{
+			name: "Pro 试用版（真实响应的字段）",
+			resp: `{"currentTier":{"id":"standard-tier","name":"Antigravity"},"cloudaicompanionProject":"aicode-consumers",
+				"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","tierId":"free-tier"}],
+				"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro · Trial","upgradeSubscriptionText":"Your Google AI Pro trial has lower rate limits"}}`,
+			want: model.CodeAssist{Project: "aicode-consumers", TierID: "standard-tier", TierName: "Antigravity", PaidTierID: "g1-pro-tier", PaidTier: "Google AI Pro · Trial"},
 		},
 		{
 			name: "要求人工验证",
