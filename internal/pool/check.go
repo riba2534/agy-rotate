@@ -184,7 +184,7 @@ func (p *Pool) tick(ctx context.Context) {
 }
 
 // dueJobs 列出到期的后台检查：额度超过 QuotaInterval 未刷新、或耗尽窗口在上次检查后已重置的 active 账号刷新额度；
-// validation_required、error 账号超过 RecheckInterval 未检查的做 Recheck。停用和缺少授权的账号不动。
+// validation_required、error 账号超过 RecheckInterval 未检查的做 Recheck。禁用和缺少授权的账号不动。
 func (p *Pool) dueJobs(now time.Time) []job {
 	var jobs []job
 	p.mu.Lock()

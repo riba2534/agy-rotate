@@ -62,7 +62,7 @@ func (p *Pool) eligible(email string, g model.Group, skip map[string]bool, now t
 	case !ok:
 		return 0, "已不在池中"
 	case !a.Enabled:
-		return 0, "已停用"
+		return 0, "已禁用"
 	case a.Status != model.StatusActive:
 		return 0, "状态不可用（" + statusText(a.Status) + "）"
 	case a.RefreshToken == "":

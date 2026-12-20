@@ -134,7 +134,7 @@ func TestRefreshAll(t *testing.T) {
 	e.p.tasks.Wait()
 	eq(t, "a", e.api.quotaCount("a@x"), 1)
 	eq(t, "b", e.api.quotaCount("b@x"), 1)
-	eq(t, "停用的号不刷新", e.api.quotaCount("off@x"), 0)
+	eq(t, "禁用的号不刷新", e.api.quotaCount("off@x"), 0)
 }
 
 func TestTick(t *testing.T) {
