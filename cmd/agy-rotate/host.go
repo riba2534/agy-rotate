@@ -27,11 +27,11 @@ import (
 	"time"
 
 	"github.com/riba2534/agy-rotate/deploy"
+	"github.com/riba2534/agy-rotate/internal/certs"
+	"github.com/riba2534/agy-rotate/internal/fsutil"
 	"github.com/riba2534/agy-rotate/internal/googleapi"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
-
-const caCommonName = "agy-rotate local CA"
 
 func serverURL() string {
 	return strings.TrimRight(envOr("AGY_ROTATE_SERVER", fmt.Sprintf("http://127.0.0.1:%d", defaultWebPort)), "/")
@@ -93,27 +93,6 @@ func homeDir() string {
 	return h
 }
 
-// writeFileAtomic 先写临时文件再 rename，保证不会留下半截文件。
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
-}
-
 // ---------------------------------------------------------------- setup
 
 func cmdSetup(ctx context.Context, args []string) error {
@@ -163,7 +142,7 @@ func cmdSetup(ctx context.Context, args []string) error {
 		return err
 	}
 	composePath := filepath.Join(*dir, "compose.yaml")
-	if err := writeFileAtomic(composePath, []byte(compose), 0o644); err != nil {
+	if err := fsutil.WriteFile(composePath, []byte(compose), 0o644); err != nil {
 		return err
 	}
 	fmt.Printf(`已写入 %s
@@ -208,7 +187,7 @@ func writeEnvFile(path string, env map[string]string) error {
 	for _, k := range keys {
 		fmt.Fprintf(&b, "%s=%s\n", k, env[k])
 	}
-	return writeFileAtomic(path, []byte(b.String()), 0o600)
+	return fsutil.WriteFile(path, []byte(b.String()), 0o600)
 }
 
 // ---------------------------------------------------------------- import
@@ -517,9 +496,9 @@ func pemSHA1(b []byte) (string, error) {
 	return strings.ToUpper(hex.EncodeToString(sum[:])), nil
 }
 
-// keychainCAHashes 返回登录钥匙串里所有名为 agy-rotate local CA 的证书 SHA-1。
+// keychainCAHashes 返回登录钥匙串里所有名为 certs.CommonName 的证书 SHA-1。
 func keychainCAHashes() []string {
-	out, err := exec.Command("security", "find-certificate", "-a", "-c", caCommonName, "-Z").Output()
+	out, err := exec.Command("security", "find-certificate", "-a", "-c", certs.CommonName, "-Z").Output()
 	if err != nil {
 		return nil
 	}
@@ -541,7 +520,7 @@ func runInteractive(name string, args ...string) error {
 // checkCATrust 通过代理 CONNECT 到 daily-cloudcode-pa，用系统信任库做 TLS 握手。
 // macOS 上 Go 使用平台校验器，结果与 agy 一致。
 func checkCATrust(ctx context.Context, proxy string) error {
-	const host = "daily-cloudcode-pa.googleapis.com"
+	const host = certs.DailyHost
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var d net.Dialer
@@ -621,7 +600,7 @@ func installShim(ctx context.Context, path, real string, force bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(path, []byte(script), 0o755); err != nil {
+	if err := fsutil.WriteFile(path, []byte(script), 0o755); err != nil {
 		return err
 	}
 	fmt.Printf("已安装 %s（原版 agy：%s）\n", path, real)
