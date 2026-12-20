@@ -76,11 +76,15 @@ func TestServiceURLsUseDeploymentEnvWhenShellIsUnset(t *testing.T) {
 	t.Setenv("AGY_ROTATE_PROXY", "")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	path := home + "/.config/agy-rotate-docker/.env"
+	dir := home + "/.config/agy-rotate-docker"
+	path := dir + "/.env"
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("AGY_ROTATE_PUBLIC_URL=https://gateway.example.test\nAGY_ROTATE_PROXY_ADDR=127.0.0.1:18131\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("AGY_ROTATE_PUBLIC_URL=https://gateway.example.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/compose.yaml", []byte("      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:18131\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := serverURL(); got != "https://gateway.example.test" {
