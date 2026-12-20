@@ -7,7 +7,7 @@
 <p align="center">
   <strong>Google Antigravity CLI 的多账号池：额度快用完时自动换号，用的时候感觉不到</strong>
   <br />
-  多个 Pro 账号共用一个本地代理，每个请求换上池里合适账号的令牌；Web 看板实时显示每个号的剩余额度。
+  多个付费 Pro 账号共用一个本地代理：agy 发往 Google 的请求在代理里换上池里账号的令牌；Web 看板实时显示每个号的剩余额度。
 </p>
 
 <p align="center">
@@ -21,8 +21,9 @@
 <p align="center">
   <a href="#agy-rotate-是什么">介绍</a> ·
   <a href="#功能总览">功能</a> ·
-  <a href="#系统架构">架构</a> ·
+  <a href="#工作原理">原理</a> ·
   <a href="#快速开始">快速开始</a> ·
+  <a href="#日常使用">日常使用</a> ·
   <a href="#换号规则">换号规则</a> ·
   <a href="#命令行">命令行</a> ·
   <a href="#配置">配置</a> ·
@@ -46,7 +47,7 @@
 
 Google Antigravity CLI（`agy`）一次只能登录一个账号。手里有好几个 Google AI Pro 号时，一个号的额度用完就得退出、换号、重新登录，正在进行的对话也会被打断。
 
-agy-rotate 把这些号放进一个**账号池**，在本机起一个代理：`agy` 发出的每个模型请求都经过代理，由代理换上池里某个账号的令牌再发给 Google。当前号的额度快用完、被限流或失效时，代理自动换到下一个号，额度用尽的请求直接用新号重发。`agy` 自己登录的账号保持不变，你照常使用 `agy` 和 `agy acp`，不用重新登录，也感觉不到换号。
+agy-rotate 把这些付费 Pro 号放进一个**账号池**，在本机起一个代理。`agy` 发往 Google Cloud Code 的请求（对话、模型列表、额度）都经过这个代理：代理把请求里 `agy` 自己的令牌换成池里某个号的令牌，再发给 Google，响应原样交还给 `agy`。当前号的额度快用完、被限流或失效时，代理自动换到下一个号，额度用尽的请求直接用新号重发。`agy` 自己登录的账号保持不变，你照常使用 `agy` 和 `agy acp`，不用重新登录，也感觉不到换号。
 
 服务用 Docker Compose 常驻在本机，自带一个 Web 看板，显示每个号的状态、剩余额度、冷却和最近的换号记录。
 
@@ -72,34 +73,57 @@ agy-rotate 把这些号放进一个**账号池**，在本机起一个代理：`a
 | **账号** | 只接受付费订阅（Google AI Pro、Ultra），试用版和免费号在添加时拒绝；在看板或命令行发起浏览器 OAuth 授权；批量导入 `agy` 凭据文件；添加或导入时写备注；启用、禁用、删除 |
 | **部署** | 一个 Go 静态二进制（纯 Go SQLite，不需要 CGO）；Docker Compose 运行，端口只发布到 127.0.0.1 |
 
-## 系统架构
+## 工作原理
+
+### 整体结构
 
 ```mermaid
 flowchart TB
     subgraph Host["你的电脑"]
-        Agy["agy（终端模式）<br/>agy acp（编辑器、Agent 客户端）"]
+        Agy["agy（终端）、agy acp（编辑器）<br/>请求里带的是 agy 自己登录的令牌"]
         Shim["包装脚本 ~/.local/bin/agy<br/>服务在线才接入，不在线直接运行原版"]
         Browser["浏览器"]
         Agy --> Shim
     end
 
     subgraph Svc["agy-rotate 容器（Docker Compose）"]
-        Proxy["代理 127.0.0.1:18121<br/>按模型分组选号、换令牌、失败重发"]
-        Web["看板 127.0.0.1:18120<br/>额度、冷却、换号记录"]
-        Pool[("账号池（SQLite）<br/>选号、冷却、额度轮询")]
-        Proxy <--> Pool
+        Proxy{"代理 127.0.0.1:18121<br/>目标是 cloudcode-pa？"}
+        Rewrite["换上池里账号的令牌<br/>选号、失败时换号重发"]
+        Pool[("账号池（SQLite）<br/>令牌、额度、冷却")]
+        Web["看板 127.0.0.1:18120"]
+        Proxy -->|"是"| Rewrite
+        Rewrite <--> Pool
         Web <--> Pool
     end
 
     Shim -->|"ACP：--cloud_code_endpoint<br/>终端：HTTPS_PROXY + 本地 CA"| Proxy
     Browser --> Web
-
-    Proxy -->|"换上池里账号的令牌"| CC["Google Cloud Code<br/>Gemini、Claude、GPT"]
-    Proxy -.->|"其他域名原样转发<br/>（agy 自己的令牌）"| Other["aicode.googleapis.com 等"]
-    Pool -->|"刷新令牌、查询额度"| Google["Google OAuth<br/>额度接口"]
+    Rewrite --> CC["Google Cloud Code<br/>对话、模型列表、额度"]
+    Proxy -.->|"否：原样转发<br/>（只有终端模式会经过这里）"| Other["其他 Google 服务<br/>aicode.googleapis.com 等"]
+    Pool -->|"刷新令牌、查询额度"| OAuth["Google OAuth<br/>Cloud Code 额度接口"]
 ```
 
-一次请求遇到额度用尽时，代理在 `agy` 看不到的地方完成换号和重发：
+两种接入方式的区别：
+
+- **ACP 模式（`agy acp`）**：agy 支持用 `--cloud_code_endpoint` 指定 Cloud Code 的地址，包装脚本把它指向本机代理。agy 用 HTTP 把请求发给代理，代理再用 HTTPS 发给 Google，不需要证书。agy 发往其他域名的请求直接出去，不经过代理。
+- **终端模式（`agy`）**：agy 只认 `HTTPS_PROXY`，所有 HTTPS 连接都会先到代理。代理只解开两个 cloudcode-pa 域名的 TLS（用本地 CA 签发的证书，所以要先 `ca trust`），其他域名的连接原样转发，不解开。
+
+### 请求经过代理时改了什么
+
+| 请求里的内容 | 代理怎么处理 |
+|---|---|
+| 目标地址 | 只改写发往 `daily-cloudcode-pa.googleapis.com`、`cloudcode-pa.googleapis.com` 的请求 |
+| `Authorization` 请求头 | 去掉 agy 自己的令牌，换成池里账号的 access token |
+| 用哪个号 | 对话请求（`streamGenerateContent`、`generateContent`）按模型名分组，用该组的当前号；模型列表、额度、账号检查等其他请求用 Gemini 组的当前号 |
+| 请求体里的 `project` | 和所选账号的 project 不同时改成该账号的；目前 Pro 号都是 `aicode-consumers`，实际不变 |
+| 对话内容、模型名、参数、`User-Agent` 等其他请求头 | 原样转发 |
+| Google 的响应 | 原样（流式）交还给 agy；响应开始前出错（例如 429）才会换号重发 |
+
+所以 agy 以为自己在用自己登录的号，Google 收到的却是池里号的请求：agy 界面上的 “Account” 仍显示 agy 自己的号，而 `/quota` 里的额度、能用的模型都来自池里的号（见[日常使用](#日常使用)）。
+
+### 额度用尽时怎么换号
+
+代理在 agy 看不到的地方完成换号和重发：
 
 ```mermaid
 sequenceDiagram
@@ -108,24 +132,24 @@ sequenceDiagram
     participant P as agy-rotate 代理
     participant Pool as 账号池
     participant G as Google Cloud Code
-    A->>P: 生成请求（模型 claude-opus-…）
+    A->>P: 对话请求（模型 claude-opus-…，带 agy 自己的令牌）
     P->>Pool: 取 Claude/GPT 组的当前号
     Pool-->>P: P04 的令牌
-    P->>G: 用 P04 发送
+    P->>G: 换成 P04 的令牌发送
     G-->>P: 429 额度用尽，2 小时后恢复
     P->>Pool: 回报 429
     Note over Pool: P04 的 Claude/GPT 组冷却 2 小时
     P->>Pool: 重新取号（排除 P04）
     Note over Pool: 当前号改为剩余最多的 P03
     Pool-->>P: P03 的令牌
-    P->>G: 用 P03 重发同一个请求
+    P->>G: 换成 P03 的令牌，重发同一个请求
     G-->>P: 200 流式响应
     P-->>A: 原样流式返回
 ```
 
 ## 快速开始
 
-需要 **Docker**（Compose v2）、**Go 1.27+**，并且本机已经安装、登录过 `agy`。`setup` 会从 `agy` 程序里探测 OAuth client secret，也可以用环境变量 `AGY_ROTATE_CLIENT_SECRET` 直接提供。目前只在 macOS 上验证过；终端模式的 CA 信任（`ca trust`）用的是 macOS 钥匙串。
+需要 **Docker**（Compose v2）、**Go 1.27+**，并且本机已经安装、登录过 `agy`：agy 启动时需要有一个自己登录的账号，免费号也可以，它的模型请求会被换成池里的号；`setup` 也要从 `agy` 程序里探测 OAuth client secret（也可以用环境变量 `AGY_ROTATE_CLIENT_SECRET` 直接提供）。目前只在 macOS 上验证过；终端模式的 CA 信任（`ca trust`）用的是 macOS 钥匙串。
 
 ### 1. 部署服务
 
@@ -151,12 +175,11 @@ make deploy         # 构建镜像 agy-rotate:local 并启动服务
 ### 3. 接入 agy
 
 ```bash
-agy-rotate shim install   # 生成 ~/.local/bin/agy，PATH 里要排在原版 agy 前面
-agy-rotate ca trust       # 可选：开启终端模式，macOS 会弹出系统密码框
-agy-rotate doctor         # 检查服务、代理、CA 信任和包装脚本
+agy-rotate shim install   # 生成 ~/.local/bin/agy，PATH 里要排在原版 agy 前面（which -a agy 第一行应是它）
+agy-rotate ca trust       # 终端里直接用 agy 需要这一步：信任本地 CA，macOS 会弹出系统密码框
 ```
 
-之后照常使用 `agy`：
+`ca trust` 成功后，包装脚本自动切到终端模式，已经打开的终端不用重开。只在编辑器里用 `agy acp` 的话可以跳过这一步。
 
 | 用法 | 怎么接入代理 | 需要信任 CA |
 |---|---|---|
@@ -165,13 +188,47 @@ agy-rotate doctor         # 检查服务、代理、CA 信任和包装脚本
 
 `agy` 自己登录的账号保持不变，只用于两个 cloudcode-pa 域名以外的请求（例如 `aicode.googleapis.com` 的配置拉取）；模型请求一律使用池里的账号。
 
-### 4. 更新
+### 4. 确认已经生效
+
+```bash
+agy-rotate doctor                  # 看板、代理、账号、CA 信任、包装脚本五项都应显示「正常」
+agy -p "Reply with exactly: OK"    # 终端模式下正常回复
+agy-rotate status                  # 当前号的「24h 请求」会增加
+```
+
+### 5. 更新
 
 ```bash
 git pull && make install && make deploy
 ```
 
 账号库在 `~/.config/agy-rotate-docker/data/`，重建容器不会丢数据。
+
+## 日常使用
+
+- **直接用**：终端里输入 `agy`，编辑器、Agent 客户端里照常用 `agy acp`，不需要任何额外操作，也不用管换号。
+- **服务停了**：包装脚本每次启动先探测代理（1 秒超时），不在线就直接运行原版 `agy`，用的是 agy 自己登录的号。
+- **临时不走账号池**：`AGY_ROTATE_BYPASS=1 agy …`。
+
+### 怎么看真正在用哪个号
+
+| 在哪看 | 显示的是 |
+|---|---|
+| agy 界面里的 “Account” | agy 自己登录的号，不会随换号变化 |
+| agy 的 `/quota` 额度 | 池里 Gemini 组当前号的额度（两个分组都显示这个号的） |
+| 看板顶部两张卡片、`agy-rotate status` 前两行 | 两个分组各自真正在用的号 |
+| 看板账号表 | 当前号那一行标着「Gemini 当前」「Claude/GPT 当前」 |
+
+换号发生时，看板的「最近事件」里会出现「换号」「冷却」记录，例如 “Gemini 组：pro01@… 剩余 6%，低于阈值 10%，切到 pro02@…（剩余 88%）”。
+
+### 手动干预
+
+| 想做的事 | 操作 |
+|---|---|
+| 指定某个号 | 看板上点这个号的「设为当前」 |
+| 让某个号暂时不参与轮换 | 看板上点「禁用」，之后点「启用」恢复 |
+| 改换号时机 | 看板顶部修改换号阈值（0–90%，默认 10%） |
+| 立即刷新额度、重新检查状态 | 看板上点「刷新额度」「重新检查」，或右上角「全部刷新」 |
 
 ## 换号规则
 
@@ -287,6 +344,10 @@ Pro 号的额度分两组，每组有 5 小时和每周两个窗口，一组的�
 
 **会影响 `agy` 自己登录的账号吗？** 不会。代理不碰那个账号，它只用于两个 cloudcode-pa 域名以外的请求（例如 `aicode.googleapis.com` 的配置拉取）；模型请求一律换成池里账号的令牌。
 
+**agy 里显示的 Account 是我自己登录的号，真的在用池里的号吗？** 是。“Account” 那一行来自 agy 本机保存的登录信息，代理改不了；但 agy 发往 Cloud Code 的请求都换成了池里号的令牌，所以 `/quota` 显示的是池里当前号的额度，自己登录的免费号也能用 Neon、Claude。真正在用哪个号，看看板或 `agy-rotate status`。
+
+**编辑器里的 agy 没走账号池？** 检查编辑器里配置的 agy 路径：写成 `/opt/homebrew/bin/agy` 这类原版的绝对路径会绕过包装脚本，改成 `agy` 或 `~/.local/bin/agy`；也可以在编辑器里直接配置 `agy acp --cloud_code_endpoint http://127.0.0.1:18121`。
+
 **服务停了，`agy` 还能用吗？** 能。包装脚本每次启动先探测代理（1 秒超时），不在线就直接运行原版 `agy`。
 
 **换号后对话上下文会丢吗？** 不会。上下文由 `agy` 随每个请求发送，换号只换令牌和请求里的 project 字段，对话内容原样转发。实测同一个 ACP 会话中途换号，模型仍然记得前几轮的内容。
@@ -318,3 +379,5 @@ make image    # 构建镜像 agy-rotate:local
 | `internal/web` | 看板页面与 API |
 | `internal/fsutil` | 原子写文件 |
 | `deploy` | `compose.yaml` 与包装脚本模板 |
+
+手工用 curl 测代理时，要带上 agy 的 `User-Agent`（形如 `antigravity/cli/<版本> (aidev_client; …)`）。代理原样转发这个请求头，用 curl 默认的 User-Agent，Google 会回 403 `SUBSCRIPTION_REQUIRED`，这不是账号的问题。
