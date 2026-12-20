@@ -18,11 +18,31 @@ import (
 )
 
 func serverURL() string {
-	return strings.TrimRight(envOr("AGY_ROTATE_SERVER", fmt.Sprintf("http://127.0.0.1:%d", defaultWebPort)), "/")
+	if value := strings.TrimSpace(os.Getenv("AGY_ROTATE_SERVER")); value != "" {
+		return strings.TrimRight(value, "/")
+	}
+	if value := deploymentEnvValue("AGY_ROTATE_PUBLIC_URL"); value != "" {
+		return strings.TrimRight(value, "/")
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", defaultWebPort)
 }
 
 func proxyAddr() string {
-	return envOr("AGY_ROTATE_PROXY", fmt.Sprintf("127.0.0.1:%d", defaultProxyPort))
+	if value := strings.TrimSpace(os.Getenv("AGY_ROTATE_PROXY")); value != "" {
+		return value
+	}
+	if value := deploymentEnvValue("AGY_ROTATE_PROXY_ADDR"); value != "" {
+		return value
+	}
+	return fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)
+}
+
+// deploymentEnvValue lets host-side commands discover a service created by
+// `agy-rotate setup` even when the Compose environment is not exported into
+// the current shell. Explicit AGY_ROTATE_* variables still take precedence.
+func deploymentEnvValue(key string) string {
+	path := filepath.Join(homeDir(), ".config", "agy-rotate-docker", ".env")
+	return strings.TrimSpace(readEnvFile(path)[key])
 }
 
 // localHTTP 访问本机服务，不走环境变量里的代理。
