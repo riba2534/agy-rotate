@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>agy-rotate</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4285F4"/>
+      <stop offset="1" stop-color="#6D28D9"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <g fill="none" stroke="#fff" stroke-width="17" stroke-linecap="round">
+    <path d="M66.9 117.2 A62 62 0 0 1 175.5 88.2"/>
+    <path d="M189.1 138.8 A62 62 0 0 1 80.5 167.8"/>
+  </g>
+  <g fill="#fff" stroke="#fff" stroke-width="5" stroke-linejoin="round">
+    <polygon points="188.4,103.5 186.5,76.3 162,96.9"/>
+    <polygon points="67.6,152.5 69.5,179.7 94,159.1"/>
+  </g>
+  <path fill="#fff" d="M128 100 C130.6 117.6 138.4 125.4 156 128 C138.4 130.6 130.6 138.4 128 156 C125.4 138.4 117.6 130.6 100 128 C117.6 125.4 125.4 117.6 128 100 Z"/>
+</svg>
