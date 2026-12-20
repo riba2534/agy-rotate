@@ -1,0 +1,206 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="2146" viewBox="0 0 1000 2146" role="img" aria-labelledby="t d">
+<title id="t">agy-rotate 时序图</title>
+<desc id="d">启动、加载额度、正常对话、额度用尽换号重发、令牌被拒后刷新重发、后台轮询六个阶段里，包装脚本、agy、代理、账号池和 Google 之间的消息顺序。</desc>
+<defs><linearGradient id="logo" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4285F4"/><stop offset="1" stop-color="#6D28D9"/></linearGradient><filter id="shadow" x="-10%" y="-10%" width="120%" height="140%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.07"/></filter><marker id="ah-api" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-api"/></marker><marker id="ah-err" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-err"/></marker><marker id="ah-mgmt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-mgmt"/></marker><marker id="ah-ok" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-ok"/></marker><marker id="ah-req" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.5,5 L0,9.2 z" class="ah-req"/></marker></defs>
+<style>text{font-family:-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", Helvetica, Arial, sans-serif;} .t{fill:#0F172A;} .m{fill:#475569;} .f{fill:#94A3B8;} .on-accent{fill:#fff;} .fill-bg{fill:#FFFFFF;} .st-bg{stroke:#FFFFFF;} .c-bg{fill:#FFFFFF;} .ln-bg{stroke:#FFFFFF;} .ic-bg{stroke:#FFFFFF;} .ah-bg{fill:#FFFFFF;} .fill-frame{fill:#E2E8F0;} .st-frame{stroke:#E2E8F0;} .c-frame{fill:#E2E8F0;} .ln-frame{stroke:#E2E8F0;} .ic-frame{stroke:#E2E8F0;} .ah-frame{fill:#E2E8F0;} .fill-text{fill:#0F172A;} .st-text{stroke:#0F172A;} .c-text{fill:#0F172A;} .ln-text{stroke:#0F172A;} .ic-text{stroke:#0F172A;} .ah-text{fill:#0F172A;} .fill-muted{fill:#475569;} .st-muted{stroke:#475569;} .c-muted{fill:#475569;} .ln-muted{stroke:#475569;} .ic-muted{stroke:#475569;} .ah-muted{fill:#475569;} .fill-faint{fill:#94A3B8;} .st-faint{stroke:#94A3B8;} .c-faint{fill:#94A3B8;} .ln-faint{stroke:#94A3B8;} .ic-faint{stroke:#94A3B8;} .ah-faint{fill:#94A3B8;} .fill-card{fill:#FFFFFF;} .st-card{stroke:#FFFFFF;} .c-card{fill:#FFFFFF;} .ln-card{stroke:#FFFFFF;} .ic-card{stroke:#FFFFFF;} .ah-card{fill:#FFFFFF;} .fill-card_line{fill:#CBD5E1;} .st-card_line{stroke:#CBD5E1;} .c-card_line{fill:#CBD5E1;} .ln-card_line{stroke:#CBD5E1;} .ic-card_line{stroke:#CBD5E1;} .ah-card_line{fill:#CBD5E1;} .fill-chip{fill:#F8FAFC;} .st-chip{stroke:#F8FAFC;} .c-chip{fill:#F8FAFC;} .ln-chip{stroke:#F8FAFC;} .ic-chip{stroke:#F8FAFC;} .ah-chip{fill:#F8FAFC;} .fill-chip_line{fill:#E2E8F0;} .st-chip_line{stroke:#E2E8F0;} .c-chip_line{fill:#E2E8F0;} .ln-chip_line{stroke:#E2E8F0;} .ic-chip_line{stroke:#E2E8F0;} .ah-chip_line{fill:#E2E8F0;} .fill-host{fill:#F8FAFC;} .st-host{stroke:#F8FAFC;} .c-host{fill:#F8FAFC;} .ln-host{stroke:#F8FAFC;} .ic-host{stroke:#F8FAFC;} .ah-host{fill:#F8FAFC;} .fill-host_line{fill:#CBD5E1;} .st-host_line{stroke:#CBD5E1;} .c-host_line{fill:#CBD5E1;} .ln-host_line{stroke:#CBD5E1;} .ic-host_line{stroke:#CBD5E1;} .ah-host_line{fill:#CBD5E1;} .fill-host_ink{fill:#475569;} .st-host_ink{stroke:#475569;} .c-host_ink{fill:#475569;} .ln-host_ink{stroke:#475569;} .ic-host_ink{stroke:#475569;} .ah-host_ink{fill:#475569;} .fill-svc{fill:#F5F3FF;} .st-svc{stroke:#F5F3FF;} .c-svc{fill:#F5F3FF;} .ln-svc{stroke:#F5F3FF;} .ic-svc{stroke:#F5F3FF;} .ah-svc{fill:#F5F3FF;} .fill-svc_line{fill:#C4B5FD;} .st-svc_line{stroke:#C4B5FD;} .c-svc_line{fill:#C4B5FD;} .ln-svc_line{stroke:#C4B5FD;} .ic-svc_line{stroke:#C4B5FD;} .ah-svc_line{fill:#C4B5FD;} .fill-svc_ink{fill:#6D28D9;} .st-svc_ink{stroke:#6D28D9;} .c-svc_ink{fill:#6D28D9;} .ln-svc_ink{stroke:#6D28D9;} .ic-svc_ink{stroke:#6D28D9;} .ah-svc_ink{fill:#6D28D9;} .fill-goo{fill:#EFF6FF;} .st-goo{stroke:#EFF6FF;} .c-goo{fill:#EFF6FF;} .ln-goo{stroke:#EFF6FF;} .ic-goo{stroke:#EFF6FF;} .ah-goo{fill:#EFF6FF;} .fill-goo_line{fill:#93C5FD;} .st-goo_line{stroke:#93C5FD;} .c-goo_line{fill:#93C5FD;} .ln-goo_line{stroke:#93C5FD;} .ic-goo_line{stroke:#93C5FD;} .ah-goo_line{fill:#93C5FD;} .fill-goo_ink{fill:#1D4ED8;} .st-goo_ink{stroke:#1D4ED8;} .c-goo_ink{fill:#1D4ED8;} .ln-goo_ink{stroke:#1D4ED8;} .ic-goo_ink{stroke:#1D4ED8;} .ah-goo_ink{fill:#1D4ED8;} .fill-req{fill:#6D28D9;} .st-req{stroke:#6D28D9;} .c-req{fill:#6D28D9;} .ln-req{stroke:#6D28D9;} .ic-req{stroke:#6D28D9;} .ah-req{fill:#6D28D9;} .fill-api{fill:#2563EB;} .st-api{stroke:#2563EB;} .c-api{fill:#2563EB;} .ln-api{stroke:#2563EB;} .ic-api{stroke:#2563EB;} .ah-api{fill:#2563EB;} .fill-mgmt{fill:#64748B;} .st-mgmt{stroke:#64748B;} .c-mgmt{fill:#64748B;} .ln-mgmt{stroke:#64748B;} .ic-mgmt{stroke:#64748B;} .ah-mgmt{fill:#64748B;} .fill-trust{fill:#D97706;} .st-trust{stroke:#D97706;} .c-trust{fill:#D97706;} .ln-trust{stroke:#D97706;} .ic-trust{stroke:#D97706;} .ah-trust{fill:#D97706;} .fill-ok{fill:#15803D;} .st-ok{stroke:#15803D;} .c-ok{fill:#15803D;} .ln-ok{stroke:#15803D;} .ic-ok{stroke:#15803D;} .ah-ok{fill:#15803D;} .fill-ok_bg{fill:#F0FDF4;} .st-ok_bg{stroke:#F0FDF4;} .c-ok_bg{fill:#F0FDF4;} .ln-ok_bg{stroke:#F0FDF4;} .ic-ok_bg{stroke:#F0FDF4;} .ah-ok_bg{fill:#F0FDF4;} .fill-err{fill:#B91C1C;} .st-err{stroke:#B91C1C;} .c-err{fill:#B91C1C;} .ln-err{stroke:#B91C1C;} .ic-err{stroke:#B91C1C;} .ah-err{fill:#B91C1C;} .fill-err_bg{fill:#FEF2F2;} .st-err_bg{stroke:#FEF2F2;} .c-err_bg{fill:#FEF2F2;} .ln-err_bg{stroke:#FEF2F2;} .ic-err_bg{stroke:#FEF2F2;} .ah-err_bg{fill:#FEF2F2;} .fill-warn{fill:#C2410C;} .st-warn{stroke:#C2410C;} .c-warn{fill:#C2410C;} .ln-warn{stroke:#C2410C;} .ic-warn{stroke:#C2410C;} .ah-warn{fill:#C2410C;} .fill-warn_bg{fill:#FFF7ED;} .st-warn_bg{stroke:#FFF7ED;} .c-warn_bg{fill:#FFF7ED;} .ln-warn_bg{stroke:#FFF7ED;} .ic-warn_bg{stroke:#FFF7ED;} .ah-warn_bg{fill:#FFF7ED;} .fill-dec{fill:#B45309;} .st-dec{stroke:#B45309;} .c-dec{fill:#B45309;} .ln-dec{stroke:#B45309;} .ic-dec{stroke:#B45309;} .ah-dec{fill:#B45309;} .fill-dec_bg{fill:#FFFBEB;} .st-dec_bg{stroke:#FFFBEB;} .c-dec_bg{fill:#FFFBEB;} .ln-dec_bg{stroke:#FFFBEB;} .ic-dec_bg{stroke:#FFFBEB;} .ah-dec_bg{fill:#FFFBEB;} .fill-loop_bg{fill:#F5F3FF;} .st-loop_bg{stroke:#F5F3FF;} .c-loop_bg{fill:#F5F3FF;} .ln-loop_bg{stroke:#F5F3FF;} .ic-loop_bg{stroke:#F5F3FF;} .ah-loop_bg{fill:#F5F3FF;} .fill-note{fill:#FFFBEB;} .st-note{stroke:#FFFBEB;} .c-note{fill:#FFFBEB;} .ln-note{stroke:#FFFBEB;} .ic-note{stroke:#FFFBEB;} .ah-note{fill:#FFFBEB;} .fill-note_line{fill:#FCD34D;} .st-note_line{stroke:#FCD34D;} .c-note_line{fill:#FCD34D;} .ln-note_line{stroke:#FCD34D;} .ic-note_line{stroke:#FCD34D;} .ah-note_line{fill:#FCD34D;} .fill-shadow{fill:#0F172A;} .st-shadow{stroke:#0F172A;} .c-shadow{fill:#0F172A;} .ln-shadow{stroke:#0F172A;} .ic-shadow{stroke:#0F172A;} .ah-shadow{fill:#0F172A;} .fill-g1{fill:#4285F4;} .st-g1{stroke:#4285F4;} .c-g1{fill:#4285F4;} .ln-g1{stroke:#4285F4;} .ic-g1{stroke:#4285F4;} .ah-g1{fill:#4285F4;} .fill-g2{fill:#6D28D9;} .st-g2{stroke:#6D28D9;} .c-g2{fill:#6D28D9;} .ln-g2{stroke:#6D28D9;} .ic-g2{stroke:#6D28D9;} .ah-g2{fill:#6D28D9;} .fill-sec1{fill:#F8FAFC;} .st-sec1{stroke:#F8FAFC;} .c-sec1{fill:#F8FAFC;} .ln-sec1{stroke:#F8FAFC;} .ic-sec1{stroke:#F8FAFC;} .ah-sec1{fill:#F8FAFC;} .fill-sec2{fill:#F5F3FF;} .st-sec2{stroke:#F5F3FF;} .c-sec2{fill:#F5F3FF;} .ln-sec2{stroke:#F5F3FF;} .ic-sec2{stroke:#F5F3FF;} .ah-sec2{fill:#F5F3FF;}</style>
+<rect x="0.5" y="0.5" width="999" height="2145" rx="20" class="fill-bg st-frame"/>
+<rect x="36" y="28" width="34" height="34" rx="9" fill="url(#logo)"/>
+<g transform="translate(36,28) scale(0.1328)" fill="none" stroke="#fff" stroke-width="17" stroke-linecap="round"><path d="M66.9 117.2 A62 62 0 0 1 175.5 88.2"/><path d="M189.1 138.8 A62 62 0 0 1 80.5 167.8"/></g>
+<g transform="translate(36,28) scale(0.1328)" fill="#fff"><polygon points="188.4,103.5 186.5,76.3 162,96.9"/><polygon points="67.6,152.5 69.5,179.7 94,159.1"/><path d="M128 100 C130.6 117.6 138.4 125.4 156 128 C138.4 130.6 130.6 138.4 128 156 C125.4 138.4 117.6 130.6 100 128 C117.6 125.4 125.4 117.6 128 100 Z"/></g>
+<text x="84" y="52" font-size="22" class="t" font-weight="700">时序图：一次会话里发生了什么</text>
+<text x="84" y="76" font-size="13.5" class="m">从启动 agy 到对话、换号、刷新令牌，以及后台的定时检查</text>
+<path d="M896.0,30 L928.0,30" fill="none" class="ln-req" stroke-width="2" marker-end="url(#ah-req)"/>
+<text x="940.0" y="34" font-size="12" class="m">调用</text>
+<path d="M896.0,51 L928.0,51" fill="none" class="ln-req" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#ah-req)"/>
+<text x="940.0" y="55" font-size="12" class="m">返回</text>
+<path d="M854.96,72 L886.96,72" fill="none" class="ln-api" stroke-width="2" marker-end="url(#ah-api)"/>
+<text x="898.96" y="76" font-size="12" class="m">调用 Google</text>
+<rect x="16" y="198" width="968" height="231" rx="12" class="fill-sec1 st-frame"/>
+<text x="32" y="220" font-size="13" class="c-req" font-weight="700">① 启动：包装脚本把 agy 接到代理</text>
+<rect x="16" y="437" width="968" height="354" rx="12" class="fill-sec2 st-frame"/>
+<text x="32" y="459" font-size="13" class="c-req" font-weight="700">② 加载账号、模型和额度（不是对话请求）</text>
+<rect x="16" y="799" width="968" height="351" rx="12" class="fill-sec1 st-frame"/>
+<text x="32" y="821" font-size="13" class="c-req" font-weight="700">③ 对话：当前号额度充足</text>
+<rect x="16" y="1158" width="968" height="472" rx="12" class="fill-sec2 st-frame"/>
+<text x="32" y="1180" font-size="13" class="c-req" font-weight="700">④ 对话：当前号额度用尽，换号重发</text>
+<rect x="16" y="1638" width="968" height="290" rx="12" class="fill-sec1 st-frame"/>
+<text x="32" y="1660" font-size="13" class="c-req" font-weight="700">⑤ 令牌被拒：刷新后同号重发</text>
+<rect x="16" y="1936" width="968" height="174" rx="12" class="fill-sec2 st-frame"/>
+<text x="32" y="1958" font-size="13" class="c-req" font-weight="700">⑥ 后台：每分钟一轮检查</text>
+<rect x="19.0" y="96" width="146" height="76" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(82,104) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2h7l4 4v12H5z"/><path d="M12 2v4h4M8 11l-1.8 1.8L8 14.6M11 11l1.8 1.8L11 14.6"/></g>
+<text x="92" y="144" font-size="13.5" class="t" font-weight="700" text-anchor="middle">包装脚本</text>
+<text x="92" y="162" font-size="10.5" class="m" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">~/.local/bin/agy</text>
+<line x1="92" y1="172" x2="92" y2="2122" class="ln-faint" stroke-width="1.4" stroke-dasharray="4 5"/>
+<rect x="169.0" y="96" width="146" height="76" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(232,104) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3"/><path d="M10 1.8v2.4M10 15.8v2.4M1.8 10h2.4M15.8 10h2.4M4.2 4.2l1.7 1.7M14.1 14.1l1.7 1.7M4.2 15.8l1.7-1.7M14.1 5.9l1.7-1.7"/></g>
+<text x="242" y="144" font-size="13.5" class="t" font-weight="700" text-anchor="middle">agy 进程</text>
+<text x="242" y="162" font-size="10.5" class="m" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">原版二进制</text>
+<line x1="242" y1="172" x2="242" y2="2122" class="ln-faint" stroke-width="1.4" stroke-dasharray="4 5"/>
+<rect x="341.0" y="96" width="146" height="76" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(404,104) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h11l-3-3M18 14H7l3 3"/></g>
+<text x="414" y="144" font-size="13.5" class="t" font-weight="700" text-anchor="middle">agy-rotate 代理</text>
+<text x="414" y="162" font-size="10.5" class="m" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">127.0.0.1:18121</text>
+<line x1="414" y1="172" x2="414" y2="2122" class="ln-faint" stroke-width="1.4" stroke-dasharray="4 5"/>
+<rect x="511.0" y="96" width="146" height="76" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(574,104) scale(1.0)" class="ic-req" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="14" height="4" rx="1.5"/><rect x="3" y="8.5" width="14" height="4" rx="1.5"/><rect x="3" y="14" width="14" height="4" rx="1.5"/></g>
+<text x="584" y="144" font-size="13.5" class="t" font-weight="700" text-anchor="middle">账号池</text>
+<text x="584" y="162" font-size="10.5" class="m" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">internal/pool</text>
+<line x1="584" y1="172" x2="584" y2="2122" class="ln-faint" stroke-width="1.4" stroke-dasharray="4 5"/>
+<rect x="681.0" y="96" width="146" height="76" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(744,104) scale(1.0)" class="ic-api" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16h9a3.5 3.5 0 00.4-7A5 5 0 005.6 8.4 3.8 3.8 0 006 16z"/></g>
+<text x="754" y="144" font-size="13.5" class="t" font-weight="700" text-anchor="middle">Cloud Code</text>
+<text x="754" y="162" font-size="10.5" class="m" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">daily-cloudcode-pa</text>
+<line x1="754" y1="172" x2="754" y2="2122" class="ln-faint" stroke-width="1.4" stroke-dasharray="4 5"/>
+<rect x="833.0" y="96" width="146" height="76" rx="12" class="fill-card st-card_line" filter="url(#shadow)"/>
+<g transform="translate(896,104) scale(1.0)" class="ic-api" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2l7 3v5c0 4.2-2.9 7-7 8-4.1-1-7-3.8-7-8V5z"/><path d="M7 10l2.2 2.2L13.5 8"/></g>
+<text x="906" y="144" font-size="13.5" class="t" font-weight="700" text-anchor="middle">Google OAuth</text>
+<text x="906" y="162" font-size="10.5" class="m" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">oauth2.googleapis.com</text>
+<line x1="906" y1="172" x2="906" y2="2122" class="ln-faint" stroke-width="1.4" stroke-dasharray="4 5"/>
+<path d="M94,254 L411,254" fill="none" class="ln-mgmt" stroke-width="1.7" marker-end="url(#ah-mgmt)"/>
+<rect x="178.7" y="236" width="148.6" height="15" class="fill-sec1"/>
+<text x="253.0" y="248" font-size="11.5" class="t" font-weight="500" text-anchor="middle">GET /healthz（1 秒超时）</text>
+<path d="M412,286 L95,286" fill="none" class="ln-mgmt" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-mgmt)"/>
+<rect x="238.7" y="268" width="28.7" height="15" class="fill-sec1"/>
+<text x="253.0" y="280" font-size="11.5" class="t" font-weight="500" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">200</text>
+<path d="M94,318 L239,318" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="96.3" y="300" width="141.4" height="15" class="fill-sec1"/>
+<text x="167.0" y="312" font-size="11.5" class="t" font-weight="500" text-anchor="middle">exec，带 HTTPS_PROXY</text>
+<path d="M244,350 L411,350" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="248.3" y="332" width="159.5" height="15" class="fill-sec1"/>
+<text x="328.0" y="344" font-size="11.5" class="t" font-weight="500" text-anchor="middle">CONNECT cloudcode-pa:443</text>
+<path d="M412,382 L245,382" fill="none" class="ln-req" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-req)"/>
+<rect x="272.7" y="364" width="110.6" height="15" class="fill-sec1"/>
+<text x="328.0" y="376" font-size="11.5" class="t" font-weight="500" text-anchor="middle">本地 CA 签发的证书</text>
+<rect x="52" y="398" width="230" height="27" rx="8" class="fill-note st-note_line"/>
+<text x="167.0" y="416" font-size="11.5" class="t" text-anchor="middle">agy 用钥匙串里信任的本地 CA 校验通过</text>
+<rect x="39.4" y="477" width="427.2" height="27" rx="8" class="fill-note st-note_line"/>
+<text x="253.0" y="495" font-size="10.5" class="t" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">loadCodeAssist · fetchAvailableModels · retrieveUserQuotaSummary</text>
+<path d="M244,530 L411,530" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="259.5" y="512" width="137.0" height="15" class="fill-sec2"/>
+<text x="328.0" y="524" font-size="11.5" class="t" font-weight="500" text-anchor="middle">同上，带 agy 自己的令牌</text>
+<path d="M416,562 L581,562" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="454.8" y="544" width="88.5" height="15" class="fill-sec2"/>
+<text x="499.0" y="556" font-size="11.5" class="t" font-weight="500" text-anchor="middle">选号（不分组）</text>
+<rect x="509.4" y="578" width="149.2" height="27" rx="8" class="fill-note st-note_line"/>
+<text x="584.0" y="596" font-size="11.5" class="t" text-anchor="middle">用 Gemini 组当前号 P23</text>
+<path d="M582,631 L417,631" fill="none" class="ln-req" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-req)"/>
+<rect x="442.7" y="613" width="112.6" height="15" class="fill-sec2"/>
+<text x="499.0" y="625" font-size="11.5" class="t" font-weight="500" text-anchor="middle">P23 的令牌（缓存）</text>
+<path d="M416,663 L751,663" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="502.9" y="645" width="162.1" height="15" class="fill-sec2"/>
+<text x="584.0" y="657" font-size="11.5" class="t" font-weight="500" text-anchor="middle">同一个请求，令牌换成 P23 的</text>
+<path d="M752,695 L417,695" fill="none" class="ln-api" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-api)"/>
+<rect x="504.7" y="677" width="158.7" height="15" class="fill-sec2"/>
+<text x="584.0" y="689" font-size="11.5" class="t" font-weight="500" text-anchor="middle">P23 的订阅、模型目录、额度</text>
+<path d="M412,727 L245,727" fill="none" class="ln-req" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-req)"/>
+<rect x="301.0" y="709" width="54.0" height="15" class="fill-sec2"/>
+<text x="328.0" y="721" font-size="11.5" class="t" font-weight="500" text-anchor="middle">原样返回</text>
+<rect x="52" y="743" width="230" height="44" rx="8" class="fill-note st-note_line"/>
+<text x="167.0" y="761" font-size="11.5" class="t" text-anchor="middle">/quota 显示的是 P23 的额度</text>
+<text x="167.0" y="778" font-size="11.5" class="t" text-anchor="middle">Account 仍显示 agy 自己登录的号</text>
+<path d="M244,855 L411,855" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="251.6" y="837" width="152.9" height="15" class="fill-sec1"/>
+<text x="328.0" y="849" font-size="11.5" class="t" font-weight="500" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">streamGenerateContent</text>
+<rect x="262.9" y="859" width="130.2" height="14" class="fill-sec1"/>
+<text x="328.0" y="870" font-size="10.5" class="m" text-anchor="middle">模型 gemini-4-neon-high</text>
+<path d="M416,899 L581,899" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="446.2" y="881" width="105.6" height="15" class="fill-sec1"/>
+<text x="499.0" y="893" font-size="11.5" class="t" font-weight="500" text-anchor="middle">选号（Gemini 组）</text>
+<rect x="490.4" y="915" width="187.3" height="27" rx="8" class="fill-note st-note_line"/>
+<text x="584.0" y="933" font-size="11.5" class="t" text-anchor="middle">P23 剩余 94% &gt; 阈值 10%，保持</text>
+<path d="M582,968 L417,968" fill="none" class="ln-req" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-req)"/>
+<rect x="465.7" y="950" width="66.7" height="15" class="fill-sec1"/>
+<text x="499.0" y="962" font-size="11.5" class="t" font-weight="500" text-anchor="middle">P23 的令牌</text>
+<path d="M416,1000 L751,1000" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="526.0" y="982" width="116.1" height="15" class="fill-sec1"/>
+<text x="584.0" y="994" font-size="11.5" class="t" font-weight="500" text-anchor="middle">换上 P23 的令牌转发</text>
+<path d="M752,1032 L417,1032" fill="none" class="ln-ok" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-ok)"/>
+<rect x="542.0" y="1014" width="84.0" height="15" class="fill-sec1"/>
+<text x="584.0" y="1026" font-size="11.5" class="t" font-weight="500" text-anchor="middle">200 · 流式响应</text>
+<path d="M412,1064 L245,1064" fill="none" class="ln-ok" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-ok)"/>
+<rect x="289.5" y="1046" width="77.0" height="15" class="fill-sec1"/>
+<text x="328.0" y="1058" font-size="11.5" class="t" font-weight="500" text-anchor="middle">原样流式返回</text>
+<path d="M416,1096 L581,1096" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="448.9" y="1078" width="100.1" height="15" class="fill-sec1"/>
+<text x="499.0" y="1090" font-size="11.5" class="t" font-weight="500" text-anchor="middle">回报 200（异步）</text>
+<path d="M586,1128 L751,1128" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="622.5" y="1110" width="93.1" height="15" class="fill-sec1"/>
+<text x="669.0" y="1122" font-size="11.5" class="t" font-weight="500" text-anchor="middle">刷新 P23 的额度</text>
+<rect x="628.2" y="1132" width="81.5" height="14" class="fill-sec1"/>
+<text x="669.0" y="1143" font-size="10.5" class="m" text-anchor="middle">最多每分钟一次</text>
+<path d="M244,1214 L411,1214" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="251.6" y="1196" width="152.9" height="15" class="fill-sec2"/>
+<text x="328.0" y="1208" font-size="11.5" class="t" font-weight="500" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">streamGenerateContent</text>
+<rect x="270.3" y="1218" width="115.3" height="14" class="fill-sec2"/>
+<text x="328.0" y="1229" font-size="10.5" class="m" text-anchor="middle">模型 claude-opus-5-5</text>
+<path d="M416,1258 L581,1258" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="432.1" y="1240" width="133.8" height="15" class="fill-sec2"/>
+<text x="499.0" y="1252" font-size="11.5" class="t" font-weight="500" text-anchor="middle">选号（Claude/GPT 组）</text>
+<path d="M582,1290 L417,1290" fill="none" class="ln-req" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-req)"/>
+<rect x="465.7" y="1272" width="66.7" height="15" class="fill-sec2"/>
+<text x="499.0" y="1284" font-size="11.5" class="t" font-weight="500" text-anchor="middle">P04 的令牌</text>
+<path d="M416,1322 L751,1322" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="526.0" y="1304" width="116.1" height="15" class="fill-sec2"/>
+<text x="584.0" y="1316" font-size="11.5" class="t" font-weight="500" text-anchor="middle">换上 P04 的令牌转发</text>
+<path d="M752,1354 L417,1354" fill="none" class="ln-err" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-err)"/>
+<rect x="496.2" y="1336" width="175.7" height="15" class="fill-sec2"/>
+<text x="584.0" y="1348" font-size="11.5" class="t" font-weight="500" text-anchor="middle">429 · RetryInfo：2 小时后恢复</text>
+<path d="M416,1386 L581,1386" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="471.9" y="1368" width="54.1" height="15" class="fill-sec2"/>
+<text x="499.0" y="1380" font-size="11.5" class="t" font-weight="500" text-anchor="middle">回报 429</text>
+<rect x="482.8" y="1402" width="202.4" height="27" rx="8" class="fill-note st-note_line"/>
+<text x="584.0" y="1420" font-size="11.5" class="t" text-anchor="middle">P04 的 Claude/GPT 组冷却 2 小时</text>
+<path d="M416,1455 L581,1455" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="442.7" y="1437" width="112.6" height="15" class="fill-sec2"/>
+<text x="499.0" y="1449" font-size="11.5" class="t" font-weight="500" text-anchor="middle">再选号（排除 P04）</text>
+<rect x="502.4" y="1471" width="163.2" height="27" rx="8" class="fill-note st-note_line"/>
+<text x="584.0" y="1489" font-size="11.5" class="t" text-anchor="middle">当前号改为剩余最多的 P03</text>
+<path d="M582,1524 L417,1524" fill="none" class="ln-req" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-req)"/>
+<rect x="465.7" y="1506" width="66.7" height="15" class="fill-sec2"/>
+<text x="499.0" y="1518" font-size="11.5" class="t" font-weight="500" text-anchor="middle">P03 的令牌</text>
+<path d="M416,1556 L751,1556" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="502.9" y="1538" width="162.1" height="15" class="fill-sec2"/>
+<text x="584.0" y="1550" font-size="11.5" class="t" font-weight="500" text-anchor="middle">同一个请求，换上 P03 的令牌</text>
+<path d="M752,1588 L417,1588" fill="none" class="ln-ok" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-ok)"/>
+<rect x="542.0" y="1570" width="84.0" height="15" class="fill-sec2"/>
+<text x="584.0" y="1582" font-size="11.5" class="t" font-weight="500" text-anchor="middle">200 · 流式响应</text>
+<path d="M412,1620 L245,1620" fill="none" class="ln-ok" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-ok)"/>
+<rect x="266.5" y="1602" width="123.0" height="15" class="fill-sec2"/>
+<text x="328.0" y="1614" font-size="11.5" class="t" font-weight="500" text-anchor="middle">原样流式返回（无感）</text>
+<path d="M416,1694 L751,1694" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="510.4" y="1676" width="147.2" height="15" class="fill-sec1"/>
+<text x="584.0" y="1688" font-size="11.5" class="t" font-weight="500" text-anchor="middle">请求（P03 的令牌已失效）</text>
+<path d="M752,1726 L417,1726" fill="none" class="ln-err" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-err)"/>
+<rect x="569.6" y="1708" width="28.7" height="15" class="fill-sec1"/>
+<text x="584.0" y="1720" font-size="11.5" class="t" font-weight="500" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">401</text>
+<path d="M416,1758 L581,1758" fill="none" class="ln-req" stroke-width="1.7" marker-end="url(#ah-req)"/>
+<rect x="440.9" y="1740" width="116.1" height="15" class="fill-sec1"/>
+<text x="499.0" y="1752" font-size="11.5" class="t" font-weight="500" text-anchor="middle">强制刷新 P03 的令牌</text>
+<path d="M586,1790 L903,1790" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="655.6" y="1772" width="178.9" height="15" class="fill-sec1"/>
+<text x="745.0" y="1784" font-size="11.5" class="t" font-weight="500" text-anchor="middle">refresh_token 换 access token</text>
+<path d="M904,1822 L587,1822" fill="none" class="ln-api" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-api)"/>
+<rect x="691.9" y="1804" width="106.2" height="15" class="fill-sec1"/>
+<text x="745.0" y="1816" font-size="11.5" class="t" font-weight="500" text-anchor="middle">新的 access token</text>
+<path d="M582,1854 L417,1854" fill="none" class="ln-req" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-req)"/>
+<rect x="477.8" y="1836" width="42.5" height="15" class="fill-sec1"/>
+<text x="499.0" y="1848" font-size="11.5" class="t" font-weight="500" text-anchor="middle">新令牌</text>
+<path d="M416,1886 L751,1886" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="545.5" y="1868" width="77.0" height="15" class="fill-sec1"/>
+<text x="584.0" y="1880" font-size="11.5" class="t" font-weight="500" text-anchor="middle">同一个号重发</text>
+<path d="M752,1918 L417,1918" fill="none" class="ln-ok" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#ah-ok)"/>
+<rect x="569.6" y="1900" width="28.7" height="15" class="fill-sec1"/>
+<text x="584.0" y="1912" font-size="11.5" class="t" font-weight="500" text-anchor="middle" font-family="&quot;SF Mono&quot;, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">200</text>
+<path d="M586,1992 L903,1992" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="671.0" y="1974" width="148.0" height="15" class="fill-sec2"/>
+<text x="745.0" y="1986" font-size="11.5" class="t" font-weight="500" text-anchor="middle">令牌剩余不到 5 分钟就刷新</text>
+<path d="M586,2024 L751,2024" fill="none" class="ln-api" stroke-width="1.7" marker-end="url(#ah-api)"/>
+<rect x="624.8" y="2006" width="88.5" height="15" class="fill-sec2"/>
+<text x="669.0" y="2018" font-size="11.5" class="t" font-weight="500" text-anchor="middle">订阅、额度检查</text>
+<rect x="608.6" y="2028" width="120.8" height="14" class="fill-sec2"/>
+<text x="669.0" y="2039" font-size="10.5" class="m" text-anchor="middle">超过 30 分钟没刷新的号</text>
+<rect x="374" y="2052" width="250" height="44" rx="8" class="fill-note st-note_line"/>
+<text x="499.0" y="2070" font-size="11.5" class="t" text-anchor="middle">用尽的窗口过了重置时间也会刷新</text>
+<text x="499.0" y="2087" font-size="11.5" class="t" text-anchor="middle">需验证、出错的号每 6 小时复查一次</text>
+</svg>
