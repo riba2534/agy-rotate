@@ -70,10 +70,14 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, host, via string
 
 // readRequestBody 读完整请求体；Content-Encoding 为 gzip 时解压，gzipped 表示已解压。
 func readRequestBody(r *http.Request) (body []byte, gzipped bool, err error) {
-	body, err = io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
-	if err != nil {
+	var buf bytes.Buffer
+	if n := r.ContentLength; n > 0 && n <= maxRequestBody {
+		buf.Grow(int(n) + bytes.MinRead) // 一次分配到位，读到 EOF 时也不用再扩容
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(r.Body, maxRequestBody+1)); err != nil {
 		return nil, false, err
 	}
+	body = buf.Bytes()
 	if len(body) > maxRequestBody {
 		return nil, false, errBodyTooLarge
 	}
