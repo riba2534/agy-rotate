@@ -200,8 +200,8 @@ func TestEndpointForwardsToDaily(t *testing.T) {
 		t.Fatalf("得到 %d %s", code, body)
 	}
 	got := h.upstreamReqs()[0]
-	if got.host != dailyHost || got.uri != "/v1internal:loadCodeAssist?x=1" {
-		t.Errorf("转发到 %s%s，期望 %s/v1internal:loadCodeAssist?x=1", got.host, got.uri, dailyHost)
+	if got.host != certs.DailyHost || got.uri != "/v1internal:loadCodeAssist?x=1" {
+		t.Errorf("转发到 %s%s，期望 %s/v1internal:loadCodeAssist?x=1", got.host, got.uri, certs.DailyHost)
 	}
 	if got.header.Get("Authorization") != "Bearer tok-a@x" {
 		t.Errorf("Authorization = %q", got.header.Get("Authorization"))
@@ -322,7 +322,7 @@ func TestMITMRewritesRequest(t *testing.T) {
 		t.Fatalf("上游收到 %d 个请求，期望 2", len(reqs))
 	}
 	got := reqs[0]
-	if got.host != dailyHost || got.uri != streamPath {
+	if got.host != certs.DailyHost || got.uri != streamPath {
 		t.Errorf("转发到 %s%s", got.host, got.uri)
 	}
 	if got.header.Get("Authorization") != "Bearer tok-a@x" {

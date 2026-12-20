@@ -23,9 +23,6 @@ import (
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
-// dailyHost 是 endpoint 模式转发的目标主机。
-const dailyHost = "daily-cloudcode-pa.googleapis.com"
-
 // Config 是代理配置，零值字段取注释里的默认值。
 type Config struct {
 	Rotator     model.Rotator
@@ -83,7 +80,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"ok":true}`)
 	default:
-		p.forward(w, r, dailyHost, "endpoint")
+		p.forward(w, r, certs.DailyHost, "endpoint")
 	}
 }
 

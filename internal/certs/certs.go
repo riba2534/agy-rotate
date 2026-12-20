@@ -20,13 +20,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/riba2534/agy-rotate/internal/fsutil"
 )
 
+// DailyHost 是 agy 默认访问的 Cloud Code 主机，代理 endpoint 模式也转发到这里。
+const DailyHost = "daily-cloudcode-pa.googleapis.com"
+
 // MITMHosts 是代理做 TLS 中间人的主机，也是 CA 名称约束允许的全部域名。
-var MITMHosts = []string{"daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"}
+var MITMHosts = []string{DailyHost, "cloudcode-pa.googleapis.com"}
+
+// CommonName 是本地 CA 证书的名称，宿主机按它在钥匙串里查找、清理旧 CA。
+const CommonName = "agy-rotate local CA"
 
 const (
-	caName          = "agy-rotate local CA"
 	caValidYears    = 3
 	leafValidity    = 7 * 24 * time.Hour
 	leafRenewBefore = 24 * time.Hour // 缓存的叶子证书剩余有效期不足这个时长时重新签发
@@ -73,7 +80,7 @@ func create(dir, certPath, keyPath string) (*CA, error) {
 	now := time.Now()
 	tpl := &x509.Certificate{
 		SerialNumber:                randomSerial(),
-		Subject:                     pkix.Name{CommonName: caName},
+		Subject:                     pkix.Name{CommonName: CommonName},
 		NotBefore:                   now.Add(-time.Hour),
 		NotAfter:                    now.AddDate(caValidYears, 0, 0),
 		IsCA:                        true,
@@ -99,10 +106,10 @@ func create(dir, certPath, keyPath string) (*CA, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := writeFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+	if err := fsutil.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
 		return nil, err
 	}
-	if err := writeFile(certPath, certPEM, 0o644); err != nil {
+	if err := fsutil.WriteFile(certPath, certPEM, 0o644); err != nil {
 		return nil, err
 	}
 	return newCA(cert, key, certPEM)
@@ -188,25 +195,4 @@ func randomSerial() *big.Int {
 		panic(err) // crypto/rand 不会失败
 	}
 	return n
-}
-
-// writeFile 先写临时文件再 rename，避免进程中断留下半个文件。
-func writeFile(path string, data []byte, perm os.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name()) // rename 成功后是空操作
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Chmod(perm); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
 }
