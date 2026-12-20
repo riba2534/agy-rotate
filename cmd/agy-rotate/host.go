@@ -24,7 +24,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/riba2534/agy-rotate/deploy"
@@ -345,21 +344,25 @@ func cmdStatus(ctx context.Context, args []string) error {
 	if err := apiCall(ctx, http.MethodGet, "/api/state", nil, &st); err != nil {
 		return err
 	}
+	return renderStatus(os.Stdout, st, *all)
+}
+
+// renderStatus 输出账号概况和额度表；all 为 false 时隐藏不可用的账号。
+func renderStatus(w io.Writer, st model.State, all bool) error {
 	active := countActive(st.Accounts)
-	fmt.Printf("可用 %d / 共 %d，换号阈值 %.0f%%\n", active, len(st.Accounts), st.Threshold*100)
+	fmt.Fprintf(w, "可用 %d / 共 %d，换号阈值 %.0f%%\n", active, len(st.Accounts), st.Threshold*100)
 	for _, g := range model.Groups {
 		cur := st.Current[g]
 		if cur == "" {
 			cur = "（未选定）"
 		}
-		fmt.Printf("%s当前：%s\n", g.Label(), cur)
+		fmt.Fprintf(w, "%s当前：%s\n", g.Label(), cur)
 	}
-	fmt.Println()
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "状态\t账号\t备注\tGemini 5h\tGemini 周\tClaude 5h\tClaude 周\t24h 请求\t冷却")
+	fmt.Fprintln(w)
+	rows := [][]string{{"状态", "账号", "备注", "Gemini 5h", "Gemini 周", "Claude 5h", "Claude 周", "24h 请求", "冷却"}}
 	hidden := 0
 	for _, a := range st.Accounts {
-		if !*all && (a.Status != model.StatusActive || !a.Enabled) {
+		if !all && (a.Status != model.StatusActive || !a.Enabled) {
 			hidden++
 			continue
 		}
@@ -367,15 +370,18 @@ func cmdStatus(ctx context.Context, args []string) error {
 		for _, c := range a.Cooldowns {
 			cds = append(cds, fmt.Sprintf("%s 至 %s", c.Group.Label(), c.Until.Local().Format("01-02 15:04")))
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+		rows = append(rows, []string{
 			statusText(a.Status, a.Enabled), a.Email, a.Note,
 			bucketText(a.Quota, model.GroupGemini, "5h", st.Now), bucketText(a.Quota, model.GroupGemini, "weekly", st.Now),
 			bucketText(a.Quota, model.Group3P, "5h", st.Now), bucketText(a.Quota, model.Group3P, "weekly", st.Now),
-			a.Requests24h.Total, strings.Join(cds, "；"))
+			strconv.Itoa(a.Requests24h.Total), strings.Join(cds, "；"),
+		})
 	}
-	tw.Flush()
+	if err := writeTable(w, rows); err != nil {
+		return err
+	}
 	if hidden > 0 {
-		fmt.Printf("\n另有 %d 个不可用账号，加 --all 查看\n", hidden)
+		fmt.Fprintf(w, "\n另有 %d 个不可用账号，加 --all 查看\n", hidden)
 	}
 	return nil
 }
