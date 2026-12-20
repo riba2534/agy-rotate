@@ -441,6 +441,10 @@ func caTrust(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// 只把校验过的第一张证书交给 security，PEM 里附带的其他证书一律丢弃。
+	if pemBytes, err = firstCertPEM(pemBytes); err != nil {
+		return err
+	}
 	if runtime.GOOS != "darwin" {
 		fmt.Println("当前系统不是 macOS，请手动把下面的证书加入系统信任（Debian/Ubuntu：复制到 /usr/local/share/ca-certificates/agy-rotate.crt 后运行 sudo update-ca-certificates）：")
 		fmt.Print(string(pemBytes))
@@ -530,6 +534,15 @@ func fetchCAPEM(ctx context.Context) ([]byte, error) {
 	return b, nil
 }
 
+// firstCertPEM 只保留 PEM 里的第一张证书。
+func firstCertPEM(b []byte) ([]byte, error) {
+	blk, _ := pem.Decode(b)
+	if blk == nil || blk.Type != "CERTIFICATE" {
+		return nil, errors.New("CA 证书格式错误")
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: blk.Type, Bytes: blk.Bytes}), nil
+}
+
 func pemSHA1(b []byte) (string, error) {
 	blk, _ := pem.Decode(b)
 	if blk == nil {
@@ -539,9 +552,9 @@ func pemSHA1(b []byte) (string, error) {
 	return strings.ToUpper(hex.EncodeToString(sum[:])), nil
 }
 
-// keychainCAHashes 返回登录钥匙串里所有名为 certs.CommonName 的证书 SHA-1。
+// keychainCAHashes 只在登录钥匙串（增删都在这里）里查找，返回所有名为 certs.CommonName 的证书 SHA-1。
 func keychainCAHashes() []string {
-	out, err := exec.Command("security", "find-certificate", "-a", "-c", certs.CommonName, "-Z").Output()
+	out, err := exec.Command("security", "find-certificate", "-a", "-c", certs.CommonName, "-Z", loginKeychain()).Output()
 	if err != nil {
 		return nil
 	}
