@@ -20,8 +20,16 @@ const (
 	checkManual                  // 显式 Recheck、重新授权：唯一能把 tos_suspended 恢复的方式
 )
 
-// RefreshQuota 立即刷新一个账号的额度。状态不是 active/error 的账号等同 Recheck；tos_suspended 的号跳过。
+// RefreshQuota 立即刷新一个账号的额度。状态不是 active/error 的账号等同 Recheck；
+// tos_suspended 的号返回 ErrInvalid，只能用 Recheck 恢复（RefreshAll 等后台流程静默跳过）。
 func (p *Pool) RefreshQuota(ctx context.Context, email string) error {
+	p.mu.Lock()
+	a, ok := p.accounts[email]
+	tos := ok && a.Status == model.StatusTOSSuspended
+	p.mu.Unlock()
+	if tos {
+		return fmt.Errorf("%w: 账号因违反服务条款被停用，确认无误后点“重新检查”恢复", model.ErrInvalid)
+	}
 	return p.check(ctx, email, checkQuota)
 }
 
