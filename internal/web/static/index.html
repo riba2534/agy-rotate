@@ -3,122 +3,83 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>agy-rotate 账号池</title>
+<meta name="color-scheme" content="dark light">
+<title>agy-rotate · 运维控制台</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script>
 </head>
 <body>
-<header class="top">
-  <div class="brand">
-    <h1>agy-rotate</h1>
-    <span id="conn" class="conn"><span class="dot"></span><span id="conn-text">连接中…</span></span>
-    <span id="updated" class="muted small"></span>
+<div class="app-shell">
+  <aside class="sidebar" aria-label="主导航">
+    <a class="brand" href="#overview" data-view-link="overview" aria-label="agy-rotate 控制台首页">
+      <span class="brand-mark">a/</span><span><strong>agy-rotate</strong><small>Gateway Console</small></span>
+    </a>
+    <nav class="nav-list">
+      <button class="nav-item active" type="button" data-view="overview"><span aria-hidden="true">⌂</span>总览</button>
+      <button class="nav-item" type="button" data-view="accounts"><span aria-hidden="true">◎</span>账号池</button>
+      <button class="nav-item" type="button" data-view="machines"><span aria-hidden="true">⌘</span>接入机器</button>
+      <button class="nav-item" type="button" data-view="events"><span aria-hidden="true">≋</span>事件日志</button>
+      <button class="nav-item" type="button" data-view="settings"><span aria-hidden="true">⚙</span>设置与文档</button>
+    </nav>
+    <div class="sidebar-foot"><span class="status-dot" id="side-status-dot"></span><span id="side-status">连接中</span><span class="mono" id="side-version"></span></div>
+  </aside>
+
+  <div class="main-shell">
+    <header class="topbar">
+      <div><p class="eyebrow">CENTRAL GATEWAY</p><h1 id="view-title">总览</h1></div>
+      <div class="top-actions">
+        <span id="conn" class="connection" role="status"><span class="status-dot"></span><span id="conn-text">连接中</span></span>
+        <span id="updated" class="muted mono small"></span>
+        <button type="button" id="btn-theme" class="icon-button" aria-label="切换主题" title="切换主题">◐</button>
+        <button type="button" id="btn-logout" class="button ghost">退出登录</button>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <div id="alert" class="notice danger" role="alert" hidden></div>
+      <div id="live" class="sr-only" aria-live="polite"></div>
+
+      <section class="view active" data-view-panel="overview" aria-labelledby="overview-heading">
+        <div class="section-heading"><div><p class="eyebrow">SYSTEM OVERVIEW</p><h2 id="overview-heading">网关运行状态</h2></div><button type="button" id="btn-refresh-all" class="button primary">刷新全部额度</button></div>
+        <div class="metric-grid">
+          <article class="metric-card accent"><span class="metric-label">可用账号</span><strong id="usable">—</strong><span id="usable-sub" class="metric-sub">加载中</span></article>
+          <article class="metric-card"><span class="metric-label">活跃会话</span><strong id="active-sessions">—</strong><span class="metric-sub">按会话固定账号</span></article>
+          <article class="metric-card"><span class="metric-label">接入机器</span><strong id="machine-count">—</strong><span class="metric-sub" id="machine-sub">加载中</span></article>
+          <article class="metric-card"><span class="metric-label">换号阈值</span><strong id="threshold-value">—</strong><span class="metric-sub">额度低于此值自动换号</span></article>
+        </div>
+        <div class="split-grid">
+          <article class="panel current-panel"><div class="panel-heading"><div><p class="eyebrow">ACTIVE ROUTING</p><h3>当前路由账号</h3></div><span class="live-pill"><span class="status-dot"></span>LIVE</span></div><div id="current-accounts" class="current-list"></div></article>
+          <article class="panel"><div class="panel-heading"><div><p class="eyebrow">RECENT ACTIVITY</p><h3>最近事件</h3></div><button class="text-button" type="button" data-view="events">查看全部 →</button></div><ol id="overview-events" class="event-list compact"></ol></article>
+        </div>
+      </section>
+
+      <section class="view" data-view-panel="accounts" aria-labelledby="accounts-heading" hidden>
+        <div class="section-heading"><div><p class="eyebrow">ACCOUNT POOL</p><h2 id="accounts-heading">账号池</h2><p class="muted">查看额度、状态和最近使用情况</p></div><button type="button" id="btn-add" class="button primary">＋ 添加账号</button></div>
+        <article class="panel"><div class="toolbar"><label class="search-field"><span class="sr-only">搜索账号</span><span aria-hidden="true">⌕</span><input id="account-search" type="search" placeholder="搜索邮箱、备注或状态" autocomplete="off"></label><select id="account-filter" aria-label="筛选账号"><option value="all">全部账号</option><option value="usable">可用</option><option value="attention">需要处理</option><option value="disabled">已禁用</option></select><span id="acc-count" class="toolbar-meta"></span></div><div class="table-wrap"><table class="data-table accounts"><caption class="sr-only">账号池列表</caption><thead><tr><th scope="col">账号</th><th scope="col">状态</th><th scope="col">Gemini 额度</th><th scope="col">Claude / GPT 额度</th><th scope="col">24 小时请求</th><th scope="col">上次检查</th><th scope="col">操作</th></tr></thead><tbody id="accounts"></tbody><tbody id="unusable-head" class="group-head" hidden><tr><td colspan="7"><button type="button" id="unusable-toggle" class="group-toggle" aria-expanded="false" aria-controls="unusable"><span aria-hidden="true">▸</span><span id="unusable-title">不可用账号</span><span id="unusable-summary" class="muted small"></span></button></td></tr></tbody><tbody id="unusable" class="unusable" hidden></tbody></table></div><p id="empty" class="empty-state muted" hidden>还没有账号。添加第一个 Google 账号后，网关会自动参与调度。</p></article>
+      </section>
+
+      <section class="view" data-view-panel="machines" aria-labelledby="machines-heading" hidden>
+        <div class="section-heading"><div><p class="eyebrow">REMOTE CLIENTS</p><h2 id="machines-heading">接入机器</h2><p class="muted">管理 machine token 和远程网关客户端</p></div><button type="button" id="btn-bootstrap" class="button primary">＋ 创建安装 Token</button></div>
+        <div id="bootstrap-result" class="token-callout" hidden></div>
+        <article class="panel"><div class="table-wrap"><table class="data-table"><caption class="sr-only">接入机器列表</caption><thead><tr><th scope="col">机器</th><th scope="col">状态</th><th scope="col">最后在线</th><th scope="col">客户端版本</th><th scope="col">最近 IP</th><th scope="col">操作</th></tr></thead><tbody id="machines"></tbody></table></div><p id="machines-empty" class="empty-state muted" hidden>还没有接入机器。创建安装 Token 后，在目标机器执行安装命令。</p></article>
+        <article class="panel guide-panel"><div class="panel-heading"><div><p class="eyebrow">QUICK START</p><h3>远程机器安装</h3></div></div><ol class="steps"><li>在上方创建一次性安装 Token</li><li>在目标机器执行 <code>agy-rotate client install --server <span id="public-url">当前网关地址</span> --token-stdin</code></li><li>输入 <code>agy</code>，请求会通过中心账号池</li></ol></article>
+      </section>
+
+      <section class="view" data-view-panel="events" aria-labelledby="events-heading" hidden>
+        <div class="section-heading"><div><p class="eyebrow">AUDIT TRAIL</p><h2 id="events-heading">事件日志</h2><p class="muted">账号状态、换号和错误事件</p></div></div>
+        <article class="panel"><div class="toolbar"><label class="search-field"><span class="sr-only">搜索事件</span><span aria-hidden="true">⌕</span><input id="event-search" type="search" placeholder="搜索事件内容或账号" autocomplete="off"></label><span id="event-count" class="toolbar-meta"></span></div><ol id="events" class="event-list full"></ol><p id="events-empty" class="empty-state muted" hidden>暂无事件</p></article>
+      </section>
+
+      <section class="view" data-view-panel="settings" aria-labelledby="settings-heading" hidden>
+        <div class="section-heading"><div><p class="eyebrow">CONFIGURATION</p><h2 id="settings-heading">设置与文档</h2><p class="muted">调整账号池策略并查看客户端接入方式</p></div></div>
+        <div class="split-grid settings-grid"><article class="panel"><div class="panel-heading"><div><p class="eyebrow">POOL POLICY</p><h3>账号池策略</h3></div></div><form id="threshold-form" class="form-stack"><label>换号阈值 <span class="input-suffix"><input id="threshold" type="number" min="0" max="90" step="1" required><span>%</span></span><small>当当前账号某个额度组低于此比例时，下一次请求切换账号。</small></label><button type="submit" class="button primary">保存设置</button></form></article><article class="panel guide-panel"><div class="panel-heading"><div><p class="eyebrow">LOCAL MODE</p><h3>本机接入</h3></div></div><p>本机 agent 在线时，直接执行 <code>agy</code> 即可。当前本机代理地址为 <code>http://{{or .ProxyAddr "<代理地址>"}}</code>。</p><div class="code-block"><code>agy-rotate ca trust</code><br><code>agy</code><br><code>agy acp --cloud_code_endpoint http://{{or .ProxyAddr "<代理地址>"}}</code></div><p><a href="/ca.pem" download>下载本机 CA 证书</a>，仅用于本机 terminal 模式。</p></article></div>
+      </section>
+    </main>
   </div>
-  <div class="top-actions">
-    <button type="button" id="btn-refresh-all">全部刷新</button>
-    <button type="button" id="btn-add" class="primary">添加账号</button>
-  </div>
-</header>
+</div>
 
-<main>
-  <section class="summary">
-    <div class="stat">
-      <div class="label">Gemini 组当前账号</div>
-      <div class="value" id="cur-gemini">—</div>
-      <div class="sub" id="cur-gemini-sub"></div>
-    </div>
-    <div class="stat">
-      <div class="label">Claude/GPT 组当前账号</div>
-      <div class="value" id="cur-3p">—</div>
-      <div class="sub" id="cur-3p-sub"></div>
-    </div>
-    <div class="stat">
-      <div class="label">可用账号</div>
-      <div class="value"><span id="usable">—</span></div>
-      <div class="sub" id="usable-sub"></div>
-    </div>
-    <div class="stat">
-      <div class="label"><label for="threshold">换号阈值</label></div>
-      <form id="threshold-form" class="value threshold">
-        <input id="threshold" type="number" min="0" max="90" step="1" required>
-        <span>%</span>
-        <button type="submit">保存</button>
-      </form>
-      <div class="sub">当前号某组剩余低于阈值时自动换号</div>
-    </div>
-  </section>
-
-  <div id="alert" class="alert" role="alert" hidden></div>
-
-  <section class="panel">
-    <div class="panel-head">
-      <h2>账号</h2>
-      <span id="acc-count" class="muted small"></span>
-    </div>
-    <table class="accounts">
-      <thead>
-        <tr>
-          <th>账号</th>
-          <th>状态</th>
-          <th>Gemini 组</th>
-          <th>Claude/GPT 组</th>
-          <th>24 小时请求</th>
-          <th>上次检查</th>
-          <th>操作</th>
-        </tr>
-      </thead>
-      <tbody id="accounts"></tbody>
-      <tbody id="unusable-head" class="group-head" hidden>
-        <tr>
-          <td colspan="7">
-            <button type="button" id="unusable-toggle" class="group-toggle" aria-expanded="false" aria-controls="unusable">
-              <span class="chev" aria-hidden="true">▸</span>
-              <span id="unusable-title">不可用账号</span>
-              <span id="unusable-summary" class="muted small"></span>
-            </button>
-          </td>
-        </tr>
-      </tbody>
-      <tbody id="unusable" class="unusable" hidden></tbody>
-    </table>
-    <p id="empty" class="empty muted" hidden>还没有账号，点右上角“添加账号”。</p>
-  </section>
-
-  <section class="panel">
-    <div class="panel-head"><h2>最近事件</h2></div>
-    <ol id="events" class="events"></ol>
-  </section>
-
-  <details class="panel guide">
-    <summary>接入说明</summary>
-    <div class="guide-body">
-      <h3>终端模式</h3>
-      <p>执行一次下面的命令信任本地 CA，之后直接运行 <code>agy</code>，请求会自动经过代理 <code>http://{{or .ProxyAddr "<代理地址>"}}</code> 并按额度换号。</p>
-      <pre><code>agy-rotate ca trust</code></pre>
-      <h3>ACP 模式</h3>
-      <p>不需要信任 CA，启动时指定端点：</p>
-      <pre><code>agy acp --cloud_code_endpoint http://{{or .ProxyAddr "<代理地址>"}}</code></pre>
-      <h3>CA 证书</h3>
-      <p><a href="/ca.pem" download>下载 ca.pem</a>。这张 CA 带名称约束，只能给 Cloud Code 的两个域名签发证书。</p>
-    </div>
-  </details>
-</main>
-
-<dialog id="add-dialog" aria-labelledby="add-title">
-  <form id="add-form">
-    <h3 id="add-title">添加账号</h3>
-    <p class="muted small">会在新标签页打开 Google 授权页面，登录要加入账号池的账号并同意授权。</p>
-    <label>邮箱提示（可选）<input id="add-hint" type="email" autocomplete="off" placeholder="name@gmail.com"></label>
-    <label>备注（可选）<input id="add-note" maxlength="100" autocomplete="off" placeholder="例如 P20 印度"></label>
-    <div id="add-result" class="add-result" hidden></div>
-    <div class="dialog-actions">
-      <button type="button" id="add-close">关闭</button>
-      <button type="submit" id="add-submit" class="primary">打开授权页面</button>
-    </div>
-  </form>
-</dialog>
-
-<div id="toast" class="toast" role="status" hidden></div>
+<dialog id="add-dialog" aria-labelledby="add-title"><form id="add-form" method="dialog"><div class="dialog-heading"><div><p class="eyebrow">ACCOUNT AUTHORIZATION</p><h3 id="add-title">添加账号</h3></div><button type="button" id="add-close" class="icon-button" aria-label="关闭">×</button></div><p class="muted">将在新标签页打开 Google 授权页面。完成后返回此窗口查看结果。</p><label>邮箱提示（可选）<input id="add-hint" type="email" autocomplete="off" placeholder="name@gmail.com"></label><label>备注（可选）<input id="add-note" maxlength="100" autocomplete="off" placeholder="例如 P20 印度"></label><div id="add-result" class="token-callout" role="status" hidden></div><div class="dialog-actions"><button type="button" id="add-cancel" class="button ghost">取消</button><button type="submit" id="add-submit" class="button primary">打开授权页面</button></div></form></dialog>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>
