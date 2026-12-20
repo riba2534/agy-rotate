@@ -69,7 +69,7 @@
 - 已安装并登录的 `agy`
 - 可访问 Google OAuth 和 Cloud Code
 
-项目目前主要在 macOS 上验证。Linux 可以运行服务和客户端，系统 CA 信任步骤需要按发行版处理。
+macOS 和 Linux 的服务、远程客户端链路都已验证。终端模式的系统 CA 信任步骤仍需按发行版处理。
 
 ### 安装 CLI
 
