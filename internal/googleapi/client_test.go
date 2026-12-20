@@ -268,25 +268,46 @@ func TestExchangeIncomplete(t *testing.T) {
 	}
 }
 
-// 上游把请求参数原样回显到错误体里时，错误文本、Message、Body 都不能带出令牌。
+// echoed 取出请求里的全部敏感值：表单解码后的各字段和 Bearer 令牌。
+func echoed(r *http.Request) (raw string, vals []string) {
+	b, _ := io.ReadAll(r.Body)
+	form, _ := url.ParseQuery(string(b))
+	for _, v := range form {
+		vals = append(vals, v[0])
+	}
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		vals = append(vals, tok)
+	}
+	return string(b), vals
+}
+
+// 上游把请求参数回显到错误体里时（原文、URL 编码、JSON 的 \/ 和 \u002F 转义），
+// 错误文本、Reason、Message、Body 都不能带出令牌。
 func TestErrorsNeverContainSecrets(t *testing.T) {
-	echo := func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		form, _ := url.ParseQuery(string(raw))
-		var b strings.Builder
-		b.WriteString("raw=" + string(raw) + " auth=" + r.Header.Get("Authorization"))
-		for k, v := range form {
-			b.WriteString(" " + k + "=" + v[0]) // 解码后的原文
-		}
-		w.WriteHeader(400)
-		io.WriteString(w, b.String())
+	handlers := map[string]http.HandlerFunc{
+		"纯文本回显": func(w http.ResponseWriter, r *http.Request) {
+			raw, vals := echoed(r)
+			w.WriteHeader(400)
+			io.WriteString(w, "raw="+raw+" vals="+strings.Join(vals, " "))
+		},
+		"JSON 编码回显": func(w http.ResponseWriter, r *http.Request) {
+			raw, vals := echoed(r)
+			msg, _ := json.Marshal("bad request: " + raw + " " + strings.Join(vals, " "))
+			writeJSON(w, 400, `{"error":{"code":400,"message":`+string(msg)+`,"status":"INVALID_ARGUMENT"}}`)
+		},
+		"RPC message 里 \\/ 转义": func(w http.ResponseWriter, r *http.Request) {
+			_, vals := echoed(r)
+			msg := strings.ReplaceAll(strings.Join(vals, " "), "/", `\/`)
+			writeJSON(w, 400, `{"error":{"code":400,"message":"bad: `+msg+`","status":"INVALID_ARGUMENT"}}`)
+		},
+		"OAuth error 字段里 \\u002F 转义": func(w http.ResponseWriter, r *http.Request) {
+			_, vals := echoed(r)
+			reason := strings.ReplaceAll(vals[0], "/", `\/`)
+			desc := strings.ReplaceAll(strings.Join(vals, " "), "/", `\u002F`)
+			writeJSON(w, 400, `{"error":"`+reason+`","error_description":"`+desc+`"}`)
+		},
 	}
-	echoJSON := func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		msg, _ := json.Marshal("bad request: " + string(raw) + " " + r.Header.Get("Authorization"))
-		writeJSON(w, 400, `{"error":{"code":400,"message":`+string(msg)+`,"status":"INVALID_ARGUMENT"}}`)
-	}
-	secrets := []string{"1//0gRefreshSecret", "ya29.AccessSecret", "GOCSPX-test-client-secret", "4/0AuthCodeSecret", "VerifierSecret_123"}
+	secrets := []string{"1//0gRefreshSecret", "ya29.Access/Secret", "GOCSPX-test-client-secret", "4/0AuthCodeSecret", "VerifierSecret_123"}
 	calls := map[string]func(*Client) error{
 		"Refresh": func(c *Client) error { _, err := c.Refresh(context.Background(), secrets[0]); return err },
 		"Exchange": func(c *Client) error {
@@ -296,25 +317,46 @@ func TestErrorsNeverContainSecrets(t *testing.T) {
 		"LoadCodeAssist": func(c *Client) error { _, err := c.LoadCodeAssist(context.Background(), secrets[1]); return err },
 		"QuotaSummary":   func(c *Client) error { _, err := c.QuotaSummary(context.Background(), secrets[1], "p"); return err },
 	}
-	for _, h := range []http.HandlerFunc{echo, echoJSON} {
+	for hname, h := range handlers {
 		for name, call := range calls {
 			c := newTestClient(t, h)
 			err := call(c)
 			var ae *model.APIError
 			if !errors.As(err, &ae) {
-				t.Fatalf("%s：应返回 *model.APIError，得到 %v", name, err)
+				t.Fatalf("%s/%s：应返回 *model.APIError，得到 %v", hname, name, err)
 			}
 			if !strings.Contains(ae.Body, redacted) {
-				t.Errorf("%s：回显的敏感值应被替换，Body = %q", name, ae.Body)
+				t.Errorf("%s/%s：回显的敏感值应被替换，Body = %q", hname, name, ae.Body)
 			}
 			for _, s := range secrets {
-				for _, text := range []string{err.Error(), ae.Message, ae.Body} {
-					if strings.Contains(text, s) || strings.Contains(text, url.QueryEscape(s)) {
-						t.Errorf("%s：错误里出现了 %q：%q", name, s, text)
+				variants := []string{s, url.QueryEscape(s),
+					strings.ReplaceAll(s, "/", `\/`), strings.ReplaceAll(s, "/", `\u002F`), strings.ReplaceAll(s, "/", `\u002f`)}
+				for _, text := range []string{err.Error(), ae.Reason, ae.Message, ae.Body} {
+					for _, v := range variants {
+						if strings.Contains(text, v) {
+							t.Errorf("%s/%s：错误里出现了 %q：%q", hname, name, v, text)
+						}
 					}
 				}
 			}
 		}
+	}
+}
+
+// 先脱敏再截断：令牌跨在 2KB 截断点上时，Body 里也不能留下半截令牌。
+func TestErrorBodyRedactedBeforeTruncate(t *testing.T) {
+	const rt = "1//0gRefreshSecretAcrossTheCut"
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(400)
+		io.WriteString(w, strings.Repeat("x", maxErrorBody-8)+rt+" tail")
+	})
+	_, err := c.Refresh(context.Background(), rt)
+	var ae *model.APIError
+	if !errors.As(err, &ae) {
+		t.Fatal(err)
+	}
+	if strings.Contains(ae.Body, rt[:8]) || !strings.HasSuffix(ae.Body, redacted[:8]) {
+		t.Errorf("Body 结尾 = %q", ae.Body[len(ae.Body)-16:])
 	}
 }
 
