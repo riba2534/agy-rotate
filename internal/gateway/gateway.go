@@ -34,11 +34,18 @@ type MachineRegistry interface {
 	TouchMachine(context.Context, string, string, string, time.Time) error
 }
 
+// SettingsStore 用于保存可轮换的中心网关设置，例如一次性注册 token。
+type SettingsStore interface {
+	GetSetting(context.Context, string) (string, error)
+	SetSetting(context.Context, string, string) error
+}
+
 // Config 是远程网关配置。
 type Config struct {
 	Rotator        model.Rotator
 	Sessions       *lease.Scheduler
 	Machines       MachineRegistry
+	Settings       SettingsStore
 	BootstrapToken string
 	AllowedHosts   []string
 	MaxBody        int64
@@ -111,7 +118,12 @@ type registerResponse struct {
 }
 
 func (g *Gateway) register(w http.ResponseWriter, r *http.Request) {
-	if g.cfg.BootstrapToken == "" {
+	bootstrap, err := g.bootstrapToken(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "bootstrap token unavailable")
+		return
+	}
+	if bootstrap == "" {
 		writeError(w, http.StatusNotFound, "remote registration disabled")
 		return
 	}
@@ -121,7 +133,7 @@ func (g *Gateway) register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid registration body")
 		return
 	}
-	if !secureEqual(body.Token, g.cfg.BootstrapToken) {
+	if !secureEqual(body.Token, bootstrap) {
 		writeError(w, http.StatusUnauthorized, "invalid bootstrap token")
 		return
 	}
@@ -147,7 +159,23 @@ func (g *Gateway) register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "machine registration failed")
 		return
 	}
+	if g.cfg.Settings != nil {
+		// Settings-backed bootstrap tokens are one-time. A static environment
+		// token remains available for backwards-compatible local deployments.
+		_ = g.cfg.Settings.SetSetting(r.Context(), "gateway.bootstrap_token", "")
+	}
 	writeJSON(w, http.StatusCreated, registerResponse{MachineID: machineID, MachineToken: token})
+}
+
+func (g *Gateway) bootstrapToken(ctx context.Context) (string, error) {
+	if g.cfg.Settings != nil {
+		v, err := g.cfg.Settings.GetSetting(ctx, "gateway.bootstrap_token")
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(v), nil
+	}
+	return strings.TrimSpace(g.cfg.BootstrapToken), nil
 }
 
 func (g *Gateway) heartbeat(w http.ResponseWriter, r *http.Request) {
@@ -192,6 +220,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "machine is unavailable")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, g.cfg.MaxBody)
 	// proxy.Handler 要求本机 Host，并从相对路径转发到 Cloud Code。所有原始请求头保留，
 	// Authorization 会由 proxy.forward 删除并替换为账号池 token。
 	rr := r.Clone(lease.WithIdentity(r.Context(), lease.Identity{MachineID: m.ID, SessionID: session}))
