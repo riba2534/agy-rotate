@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ const (
 	maxRequestBody = 64 << 20 // 请求体上限（解压后）
 	maxReportBody  = 64 << 10 // 回报给账号池用于判断的错误响应体上限
 	maxErrorBody   = 1 << 20  // 非 2xx 响应体缓冲上限，超出部分丢弃（Google 的错误体只有几 KB）
+	maxPrealloc    = 1 << 20  // 按 Content-Length 预分配的上限：声明值不可信，不够时 ReadFrom 再扩容
 	maxNetRetries  = 1        // 网络错误后最多换号重试的次数
 )
 
@@ -27,19 +30,30 @@ var errBodyTooLarge = errors.New("请求体超过 64MB")
 
 // call 是一个下游请求的转发过程：请求体只读一次，每次尝试按租到的账号改写后重放。
 type call struct {
-	p       *proxy
-	r       *http.Request
-	host    string
-	via     string
-	header  http.Header                // 已去掉逐跳头、Authorization、Content-Length
-	body    []byte                     // 已解压
-	fields  map[string]json.RawMessage // 请求体是 JSON 对象时的顶层字段，否则为 nil
-	method  string                     // URL 路径里 ":" 之后的方法名
-	modelID string
-	group   model.Group
+	p        *proxy
+	r        *http.Request
+	host     string
+	upstream *url.URL // UpstreamURL(host) 解析结果，只取 scheme 和主机
+	via      string
+	header   http.Header                // 已去掉逐跳头、Authorization、Content-Length
+	body     []byte                     // 已解压
+	fields   map[string]json.RawMessage // 请求体是 JSON 对象时的顶层字段，否则为 nil
+	method   string                     // URL 路径里 ":" 之后的方法名
+	modelID  string
+	group    model.Group
 }
 
 func (p *proxy) forward(w http.ResponseWriter, r *http.Request, host, via string) {
+	if !originForm(r) {
+		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "agy-rotate: 只接受以 / 开头的相对路径请求")
+		return
+	}
+	upstream, err := url.Parse(p.cfg.UpstreamURL(host))
+	if err != nil || upstream.Host == "" {
+		p.log.Error("上游地址无效", "host", host, "err", err)
+		writeError(w, http.StatusBadGateway, "UNAVAILABLE", "agy-rotate: 上游地址无效")
+		return
+	}
 	body, gzipped, err := readRequestBody(r)
 	switch {
 	case errors.Is(err, errBodyTooLarge):
@@ -49,7 +63,7 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, host, via string
 		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "agy-rotate: 读取请求体失败")
 		return
 	}
-	c := &call{p: p, r: r, host: host, via: via, header: r.Header.Clone(), body: body}
+	c := &call{p: p, r: r, host: host, upstream: upstream, via: via, header: r.Header.Clone(), body: body}
 	removeHopHeaders(c.header)
 	c.header.Del("Authorization")
 	c.header.Del("Content-Length")
@@ -68,11 +82,17 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, host, via string
 	c.run(w)
 }
 
+// originForm 判断请求行是否为 origin-form（"/path?query"）。MITM 连接里客户端可以写
+// "https:.evil.example/x" 这类 opaque 或绝对形式，不能让它们参与拼出上游地址。
+func originForm(r *http.Request) bool {
+	return strings.HasPrefix(r.RequestURI, "/") && r.URL.Opaque == "" && !r.URL.IsAbs() && r.URL.Host == ""
+}
+
 // readRequestBody 读完整请求体；Content-Encoding 为 gzip 时解压，gzipped 表示已解压。
 func readRequestBody(r *http.Request) (body []byte, gzipped bool, err error) {
 	var buf bytes.Buffer
-	if n := r.ContentLength; n > 0 && n <= maxRequestBody {
-		buf.Grow(int(n) + bytes.MinRead) // 一次分配到位，读到 EOF 时也不用再扩容
+	if n := r.ContentLength; n > 0 {
+		buf.Grow(int(min(n, maxPrealloc)) + bytes.MinRead)
 	}
 	if _, err := buf.ReadFrom(io.LimitReader(r.Body, maxRequestBody+1)); err != nil {
 		return nil, false, err
@@ -204,9 +224,14 @@ func (c *call) do(ctx context.Context, lease model.Lease, try int) (*http.Respon
 }
 
 func (c *call) send(ctx context.Context, token, project string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, c.r.Method, c.p.cfg.UpstreamURL(c.host)+c.r.URL.RequestURI(), bytes.NewReader(c.bodyFor(project)))
+	// scheme 和主机只来自 UpstreamURL，下游请求只贡献路径和查询。
+	target := url.URL{Scheme: c.upstream.Scheme, Host: c.upstream.Host, Path: c.r.URL.Path, RawPath: c.r.URL.RawPath, RawQuery: c.r.URL.RawQuery}
+	req, err := http.NewRequestWithContext(ctx, c.r.Method, target.String(), bytes.NewReader(c.bodyFor(project)))
 	if err != nil {
 		return nil, err
+	}
+	if req.URL.Host != c.upstream.Host { // 带上令牌之前再确认一次主机
+		return nil, fmt.Errorf("转发目标主机 %q 与预期 %q 不符", req.URL.Host, c.upstream.Host)
 	}
 	req.Header = c.header.Clone()
 	req.Header.Set("Authorization", "Bearer "+token)
