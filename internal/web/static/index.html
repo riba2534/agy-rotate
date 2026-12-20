@@ -69,6 +69,18 @@
         </tr>
       </thead>
       <tbody id="accounts"></tbody>
+      <tbody id="unusable-head" class="group-head" hidden>
+        <tr>
+          <td colspan="7">
+            <button type="button" id="unusable-toggle" class="group-toggle" aria-expanded="false" aria-controls="unusable">
+              <span class="chev" aria-hidden="true">▸</span>
+              <span id="unusable-title">不可用账号</span>
+              <span id="unusable-summary" class="muted small"></span>
+            </button>
+          </td>
+        </tr>
+      </tbody>
+      <tbody id="unusable" class="unusable" hidden></tbody>
     </table>
     <p id="empty" class="empty muted" hidden>还没有账号，点右上角“添加账号”。</p>
   </section>

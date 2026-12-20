@@ -213,11 +213,49 @@ function windowRemaining(b, now) {
   return !Number.isNaN(reset) && reset <= now ? 1 : b.remaining || 0;
 }
 
+// 账号分两段：可用且启用的照常显示；其余放进默认折叠的“不可用账号”区域，展开状态记在 localStorage。
 function renderAccounts(now) {
   const accounts = state.accounts;
-  $('acc-count').textContent = accounts.length ? `共 ${accounts.length} 个` : '';
+  const usable = accounts.filter(isUsable);
+  const unusable = accounts.filter((a) => !isUsable(a));
+  $('acc-count').textContent = accounts.length ? `可用 ${usable.length} 个，共 ${accounts.length} 个` : '';
   $('empty').hidden = accounts.length > 0;
-  $('accounts').replaceChildren(...accounts.map((a) => accountRow(a, now)));
+  $('accounts').replaceChildren(...usable.map((a) => accountRow(a, now)));
+  $('unusable').replaceChildren(...unusable.map((a) => accountRow(a, now)));
+  $('unusable-head').hidden = unusable.length === 0;
+  $('unusable-title').textContent = `不可用账号（${unusable.length}）`;
+  const counts = new Map();
+  for (const a of unusable) {
+    const label = a.enabled ? statusOf(a.status).text : '已禁用';
+    counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  $('unusable-summary').textContent = [...counts].map(([label, n]) => `${label} ${n}`).join(' · ');
+  applyUnusableOpen();
+}
+
+const UNUSABLE_OPEN_KEY = 'agy-rotate.unusable-open';
+
+function unusableOpen() {
+  try {
+    return localStorage.getItem(UNUSABLE_OPEN_KEY) === '1';
+  } catch {
+    return false; // 存储不可用时按默认折叠
+  }
+}
+
+function applyUnusableOpen() {
+  const open = unusableOpen();
+  $('unusable').hidden = !open || $('unusable-head').hidden;
+  $('unusable-toggle').setAttribute('aria-expanded', String(open));
+}
+
+function toggleUnusable() {
+  try {
+    localStorage.setItem(UNUSABLE_OPEN_KEY, unusableOpen() ? '0' : '1');
+  } catch {
+    // 存储不可用时本次不改变
+  }
+  applyUnusableOpen();
 }
 
 function accountRow(a, now) {
@@ -469,6 +507,7 @@ function openAddDialog() {
 document.addEventListener('DOMContentLoaded', () => {
   $('btn-refresh-all').addEventListener('click', refreshAll);
   $('btn-add').addEventListener('click', openAddDialog);
+  $('unusable-toggle').addEventListener('click', toggleUnusable);
   $('threshold-form').addEventListener('submit', saveThreshold);
   $('add-form').addEventListener('submit', startLogin);
   $('add-close').addEventListener('click', () => $('add-dialog').close());

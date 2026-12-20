@@ -494,3 +494,37 @@ func TestStaticJSSendsCSRFHeader(t *testing.T) {
 		t.Error("index.html 有内联事件处理器")
 	}
 }
+
+// TestUnusableSectionMarkup 检查“不可用账号”折叠区：首页有默认隐藏的折叠区和切换按钮，
+// 前端把不可用账号渲染进去，并把展开状态记在 localStorage。
+func TestUnusableSectionMarkup(t *testing.T) {
+	e := newEnv(t, nil)
+	page := e.do("GET", "/", "", false).Body.String()
+	for _, want := range []string{
+		`<tbody id="unusable-head" class="group-head" hidden>`,
+		`id="unusable-toggle"`,
+		`aria-expanded="false" aria-controls="unusable"`,
+		`<tbody id="unusable" class="unusable" hidden></tbody>`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("首页缺少 %q", want)
+		}
+	}
+	js, _ := staticFS.ReadFile("static/app.js")
+	for _, want := range []string{
+		"accounts.filter((a) => !isUsable(a))",
+		"$('unusable').replaceChildren(",
+		"$('unusable-head').hidden = unusable.length === 0",
+		"localStorage.getItem(UNUSABLE_OPEN_KEY)",
+		"localStorage.setItem(UNUSABLE_OPEN_KEY",
+		"$('unusable-toggle').addEventListener('click', toggleUnusable)",
+	} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("app.js 缺少 %q", want)
+		}
+	}
+	css, _ := staticFS.ReadFile("static/style.css")
+	if !strings.Contains(string(css), ".accounts tbody.group-head td::before { content: none; }") {
+		t.Error("窄屏卡片布局没有处理折叠区标题行")
+	}
+}
