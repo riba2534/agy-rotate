@@ -1,0 +1,33 @@
+# 配置参考
+
+## 服务变量
+
+| 变量 | 示例 | 说明 |
+|---|---|---|
+| `AGY_ROTATE_DATA` | `/data` | SQLite 和 CA 所在目录 |
+| `AGY_ROTATE_WEB_LISTEN` | `0.0.0.0:18120` | Web 和网关监听地址 |
+| `AGY_ROTATE_PROXY_LISTEN` | `0.0.0.0:18121` | Cloud Code 代理监听地址 |
+| `AGY_ROTATE_PUBLIC_URL` | `https://gateway.example.test` | Web 地址和 OAuth 回调基址 |
+| `AGY_ROTATE_PROXY_ADDR` | `localhost:18121` | 页面展示的代理地址 |
+| `AGY_ROTATE_CLIENT_ID` | `<client-id>` | OAuth client ID |
+| `AGY_ROTATE_CLIENT_SECRET` | `<client-secret>` | OAuth client secret |
+| `AGY_ROTATE_REMOTE_ENABLED` | `true` | 开启中心网关 |
+| `AGY_ROTATE_ADMIN_PASSWORD_HASH` | `pbkdf2-sha256$...` | 管理员密码哈希 |
+| `AGY_ROTATE_BOOTSTRAP_TOKEN` | `<bootstrap-token>` | 首次机器注册 token |
+| `AGY_ROTATE_SESSION_IDLE` | `30m` | 会话租约空闲时间 |
+| `AGY_ROTATE_ALLOWED_TARGETS` | `daily-cloudcode-pa.googleapis.com` | 允许转发的主机列表 |
+
+## 客户端变量
+
+| 变量 | 说明 |
+|---|---|
+| `AGY_ROTATE_CLIENT_DIR` | 客户端配置目录 |
+| `AGY_ROTATE_REMOTE_SERVER` | `client install` 默认中心地址 |
+| `AGY_ROTATE_BYPASS` | 当前 agy 进程绕过 shim |
+| `AGY_ROTATE_SESSION_ID` | 为 shim 指定会话 ID |
+
+## Compose
+
+`agy-rotate setup` 生成 Compose 文件和 `.env`。默认宿主机绑定仅限本机。中心部署应显式设置 `--remote`、`--public-url` 和管理员密码，并由反向代理提供 TLS。
+
+不要把 `.env`、数据库、CA 私钥或 machine token 提交到 Git。

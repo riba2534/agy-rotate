@@ -1,0 +1,23 @@
+flowchart TD
+    start[agy 发起请求] --> mode{接入模式}
+    mode -->|ACP| endpoint[本地 agent 或本地代理 endpoint]
+    mode -->|终端| mitm[HTTPS_PROXY 与本机 MITM]
+    endpoint --> target[校验目标主机和相对路径]
+    mitm --> target
+    target --> auth{远程 machine token?}
+    auth -->|是| verify[验证 machine token 与会话 ID]
+    auth -->|否| local[使用本机账号池]
+    verify --> group[按模型决定额度分组]
+    local --> group
+    group --> lease[获取或复用账号租约]
+    lease --> rewrite[替换 Authorization 和 project]
+    rewrite --> upstream[请求 Cloud Code]
+    upstream --> result{响应是否可重试}
+    result -->|成功| stream[流式返回响应]
+    result -->|401| refresh[刷新令牌并重试]
+    result -->|账号级 429/403| switch[冷却或标记账号并切换]
+    result -->|容量或已开始响应| return[原样返回]
+    refresh --> upstream
+    switch --> lease
+    stream --> done[请求完成]
+    return --> done
