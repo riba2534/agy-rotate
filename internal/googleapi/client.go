@@ -13,9 +13,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/riba2534/agy-rotate/internal/model"
 )
@@ -197,7 +199,7 @@ func emailFromIDToken(idToken string) string {
 }
 
 // do 发送请求并返回 2xx 响应体；非 2xx 返回 *model.APIError。
-// secrets 是请求里带的令牌等敏感值，会从错误体里抹掉，防止上游回显后进入错误文本。
+// secrets 是请求里带的令牌等敏感值，会从错误里抹掉，防止上游回显后进入错误文本。
 func (c *Client) do(req *http.Request, op string, secrets ...string) ([]byte, error) {
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -206,7 +208,7 @@ func (c *Client) do(req *http.Request, op string, secrets ...string) ([]byte, er
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorRead))
-		return nil, newAPIError(op, resp.StatusCode, redact(string(raw), secrets))
+		return nil, newAPIError(op, resp.StatusCode, string(raw), secrets)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
@@ -215,21 +217,35 @@ func (c *Client) do(req *http.Request, op string, secrets ...string) ([]byte, er
 	return body, nil
 }
 
-// newAPIError 解析两种错误体：OAuth 的 {"error":"invalid_grant","error_description":"..."}，
-// 以及 Google RPC 的 {"error":{"status":...,"message":...,"details":[...]}}（Reason 优先取 ErrorInfo.reason）。
-func newAPIError(op string, status int, body string) *model.APIError {
-	e := &model.APIError{Op: op, Status: status, Body: model.Truncate(body, maxErrorBody)}
+// newAPIError 解析错误体后，把 secrets 从 Reason、Message、Body 里全部抹掉，最后再截断 Body
+// （先截断可能留下半截令牌）。解析出的字段已还原 JSON 转义，原文匹配即可；Body 用 secretPattern 覆盖各种编码。
+func newAPIError(op string, status int, body string, secrets []string) *model.APIError {
+	reason, message := parseErrorBody(body)
+	for _, v := range secrets {
+		if v == "" {
+			continue
+		}
+		re := secretPattern(v)
+		reason = re.ReplaceAllLiteralString(reason, redacted)
+		message = re.ReplaceAllLiteralString(message, redacted)
+		body = re.ReplaceAllLiteralString(body, redacted)
+	}
+	return &model.APIError{Op: op, Status: status, Reason: reason, Message: message, Body: model.Truncate(body, maxErrorBody)}
+}
+
+// parseErrorBody 解析两种错误体：OAuth 的 {"error":"invalid_grant","error_description":"..."}，
+// 以及 Google RPC 的 {"error":{"status":...,"message":...,"details":[...]}}（reason 优先取 ErrorInfo.reason）。
+func parseErrorBody(body string) (reason, message string) {
 	var w struct {
 		Error       json.RawMessage `json:"error"`
 		Description string          `json:"error_description"`
 	}
 	if json.Unmarshal([]byte(body), &w) != nil || len(w.Error) == 0 {
-		return e
+		return "", ""
 	}
 	var code string
 	if json.Unmarshal(w.Error, &code) == nil {
-		e.Reason, e.Message = code, w.Description
-		return e
+		return code, w.Description
 	}
 	var rpc struct {
 		Status  string `json:"status"`
@@ -240,26 +256,29 @@ func newAPIError(op string, status int, body string) *model.APIError {
 		} `json:"details"`
 	}
 	if json.Unmarshal(w.Error, &rpc) != nil {
-		return e
+		return "", ""
 	}
-	e.Reason, e.Message = rpc.Status, rpc.Message
 	for _, d := range rpc.Details {
 		if strings.HasSuffix(d.Type, "google.rpc.ErrorInfo") && d.Reason != "" {
-			e.Reason = d.Reason
-			break
+			return d.Reason, rpc.Message
 		}
 	}
-	return e
+	return rpc.Status, rpc.Message
 }
 
-// redact 把 secrets 的原文和 URL 编码形式（回显 form 请求体时）替换成占位符。
-func redact(s string, secrets []string) string {
-	for _, v := range secrets {
-		if v == "" {
-			continue
+// secretPattern 匹配 v 在原始响应体里的各种写法：每个字符可以是原文、URL 编码（%2F）
+// 或 JSON 的 \u002f 转义，"/" 还可以是 JSON 的 \/；十六进制不区分大小写。
+func secretPattern(v string) *regexp.Regexp {
+	var b strings.Builder
+	for _, r := range v {
+		b.WriteString("(?:" + regexp.QuoteMeta(string(r)))
+		if r < utf8.RuneSelf {
+			fmt.Fprintf(&b, `|%%(?i:%02x)|\\u00(?i:%02x)`, r, r)
 		}
-		s = strings.ReplaceAll(s, v, redacted)
-		s = strings.ReplaceAll(s, url.QueryEscape(v), redacted)
+		if r == '/' {
+			b.WriteString(`|\\/`)
+		}
+		b.WriteString(")")
 	}
-	return s
+	return regexp.MustCompile(b.String())
 }
