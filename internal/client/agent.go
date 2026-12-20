@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/riba2534/agy-rotate/internal/certs"
@@ -131,7 +132,18 @@ func (a *Agent) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { a.forward(w, req, host) }), ReadHeaderTimeout: time.Minute, IdleTimeout: 5 * time.Minute}
-	_ = srv.Serve(&singleConnListener{conn: tc})
+	listener := newSingleConnListener(tc)
+	finished := make(chan struct{})
+	go func() {
+		select {
+		case <-r.Context().Done():
+			_ = tc.Close()
+			listener.Close()
+		case <-finished:
+		}
+	}()
+	_ = srv.Serve(listener)
+	close(finished)
 }
 
 func containsHost(host string) bool {
@@ -253,18 +265,39 @@ func (c *prefixConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 type singleConnListener struct {
 	conn net.Conn
+	done chan struct{}
+	once sync.Once
 	used bool
+}
+
+func newSingleConnListener(conn net.Conn) *singleConnListener {
+	return &singleConnListener{conn: conn, done: make(chan struct{})}
 }
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
 	if l.used {
+		<-l.done
 		return nil, net.ErrClosed
 	}
 	l.used = true
-	return l.conn, nil
+	return &singleConn{Conn: l.conn, done: l.done, once: &l.once}, nil
 }
-func (l *singleConnListener) Close() error   { return l.conn.Close() }
+func (l *singleConnListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
 func (l *singleConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+type singleConn struct {
+	net.Conn
+	done chan struct{}
+	once *sync.Once
+}
+
+func (c *singleConn) Close() error {
+	c.once.Do(func() { close(c.done) })
+	return c.Conn.Close()
+}
 
 func pipe(a, b net.Conn) {
 	done := make(chan struct{}, 2)

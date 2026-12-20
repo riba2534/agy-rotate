@@ -20,6 +20,8 @@ type ComposeParams struct {
 	Image          string // 例如 agy-rotate:local
 	WebPort        int    // 看板端口，宿主和容器相同
 	ProxyPort      int    // 代理端口，宿主和容器相同
+	WebBind        string // 看板宿主机绑定地址，默认仅本机
+	ProxyBind      string // 代理宿主机绑定地址，默认仅本机
 	TZ             string
 	PublicURL      string // 远程管理后台和网关的公开地址，空时使用本机地址
 	RemoteEnabled  bool
@@ -67,6 +69,12 @@ func ParseShim(script []byte) (p ShimParams, ok bool) {
 
 // Compose 渲染 compose.yaml。
 func Compose(p ComposeParams) (string, error) {
+	if p.WebBind == "" {
+		p.WebBind = "127.0.0.1"
+	}
+	if p.ProxyBind == "" {
+		p.ProxyBind = "127.0.0.1"
+	}
 	if p.PublicURL == "" {
 		p.PublicURL = "http://127.0.0.1:" + strconv.Itoa(p.WebPort)
 	}
