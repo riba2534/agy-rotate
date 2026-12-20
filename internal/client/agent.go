@@ -156,6 +156,11 @@ func containsHost(host string) bool {
 }
 
 func (a *Agent) tunnel(w http.ResponseWriter, r *http.Request) {
+	host, port, err := net.SplitHostPort(r.Host)
+	if err == nil && port == "443" && containsTunnelHost(host) {
+		a.relayTunnel(w, r, strings.ToLower(host))
+		return
+	}
 	d := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	up, err := d.DialContext(r.Context(), "tcp", r.Host)
 	if err != nil {
@@ -168,6 +173,64 @@ func (a *Agent) tunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pipe(conn, up)
+}
+
+func containsTunnelHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	for _, allowed := range certs.TunnelHosts {
+		if host == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// relayTunnel 把少量需要中心出口的原始 TLS 隧道转发到中心。请求和响应
+// 通过一个 HTTP POST 全双工流传输，TLS 内容本身不在中心解密。
+func (a *Agent) relayTunnel(w http.ResponseWriter, r *http.Request, host string) {
+	conn := hijack(w)
+	if conn == nil {
+		return
+	}
+	pr, pw := io.Pipe()
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, a.server.ResolveReference(&url.URL{Path: "/gateway/v1/tunnel"}).String(), pr)
+	if err != nil {
+		conn.Close()
+		return
+	}
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("X-Agy-Session", a.cfg.Session)
+	req.Header.Set("X-Agy-Tunnel-Addr", net.JoinHostPort(host, "443"))
+
+	response := make(chan struct {
+		resp *http.Response
+		err  error
+	}, 1)
+	go func() {
+		resp, err := a.http.Do(req)
+		response <- struct {
+			resp *http.Response
+			err  error
+		}{resp, err}
+	}()
+	go func() {
+		_, copyErr := io.Copy(pw, conn)
+		_ = pw.CloseWithError(copyErr)
+	}()
+
+	result := <-response
+	if result.err != nil || result.resp == nil || result.resp.StatusCode != http.StatusOK {
+		if result.resp != nil {
+			_ = result.resp.Body.Close()
+		}
+		conn.Close()
+		return
+	}
+	_, _ = io.Copy(conn, result.resp.Body)
+	_ = result.resp.Body.Close()
+	conn.Close()
 }
 
 func (a *Agent) forward(w http.ResponseWriter, r *http.Request, host string) {

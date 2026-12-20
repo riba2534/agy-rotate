@@ -10,9 +10,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -104,6 +106,7 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("POST /gateway/v1/register", g.register)
 	mux.HandleFunc("POST /gateway/v1/heartbeat", g.heartbeat)
 	mux.HandleFunc("POST /gateway/v1/forward", g.forward)
+	mux.HandleFunc("POST /gateway/v1/tunnel", g.tunnel)
 	return mux
 }
 
@@ -232,6 +235,67 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 		rr.Header.Del(k)
 	}
 	g.proxy.ServeHTTP(w, rr)
+}
+
+// tunnel 为远程客户端提供受限的原始 TLS 隧道。只有 certs.TunnelHosts
+// 中的域名可以使用，避免把中心网关变成任意 TCP 转发器。
+func (g *Gateway) tunnel(w http.ResponseWriter, r *http.Request) {
+	m, ok := g.authenticate(r)
+	if !ok || !g.cfg.PublicEnabled {
+		writeError(w, http.StatusUnauthorized, "invalid machine token")
+		return
+	}
+	addr := strings.TrimSpace(r.Header.Get("X-Agy-Tunnel-Addr"))
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port != "443" || !slices.Contains(certs.TunnelHosts, strings.ToLower(host)) {
+		writeError(w, http.StatusForbidden, "tunnel target is not allowed")
+		return
+	}
+	session := strings.TrimSpace(r.Header.Get("X-Agy-Session"))
+	if session == "" || len(session) > 128 {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	if err := g.cfg.Machines.TouchMachine(r.Context(), m.ID, remoteIP(r), r.Header.Get("X-Agy-Client-Version"), time.Now().UTC()); err != nil {
+		writeError(w, http.StatusUnauthorized, "machine is unavailable")
+		return
+	}
+	dialer := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	up, err := dialer.DialContext(r.Context(), "tcp", addr)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "tunnel connection failed")
+		return
+	}
+	defer up.Close()
+	rc := http.NewResponseController(w)
+	if err := rc.EnableFullDuplex(); err != nil {
+		writeError(w, http.StatusInternalServerError, "full duplex is unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	_ = rc.Flush()
+	copyDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(up, r.Body)
+		if tcp, ok := up.(*net.TCPConn); ok {
+			_ = tcp.CloseWrite()
+		}
+		close(copyDone)
+	}()
+	_, _ = io.Copy(tunnelFlushWriter{ResponseWriter: w, controller: rc}, up)
+	<-copyDone
+}
+
+type tunnelFlushWriter struct {
+	http.ResponseWriter
+	controller *http.ResponseController
+}
+
+func (w tunnelFlushWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	_ = w.controller.Flush()
+	return n, err
 }
 
 func (g *Gateway) authenticate(r *http.Request) (model.Machine, bool) {
