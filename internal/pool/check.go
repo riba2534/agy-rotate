@@ -81,12 +81,16 @@ func (p *Pool) runCheck(ctx context.Context, email string, mode checkMode) error
 		if ca.Project != "" {
 			project = ca.Project
 		}
+		// 验证链接跟着状态一起写，检查结果被放弃时不动它
 		apply := func(a *model.Account) {
 			a.Project = project
-			a.TierID, a.TierName, a.PaidTier, a.ValidationURL = ca.TierID, ca.TierName, ca.PaidTier, ca.ValidationURL
+			a.TierID, a.TierName, a.PaidTier = ca.TierID, ca.TierName, ca.PaidTier
 		}
 		if ca.ValidationURL != "" {
-			p.setStatus(email, model.StatusValidationRequired, "Google 要求人工验证", apply, ver)
+			p.setStatus(email, model.StatusValidationRequired, "Google 要求人工验证", func(a *model.Account) {
+				apply(a)
+				a.ValidationURL = ca.ValidationURL
+			}, ver)
 			return nil
 		}
 		if err := p.update(email, apply); errors.Is(err, model.ErrNotFound) {
