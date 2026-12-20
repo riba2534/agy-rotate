@@ -1,0 +1,37 @@
+name: Bug report
+description: 报告可复现的问题
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 请不要提交账号、token、私有地址、数据库、CA 私钥或完整日志。安全问题请阅读 SECURITY.md。
+  - type: input
+    id: version
+    attributes:
+      label: 版本或提交
+      placeholder: v0.1.0 或 commit SHA
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统和运行模式
+      placeholder: macOS 本机模式或 Linux 远程客户端
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为和脱敏日志
+    validations:
+      required: true
