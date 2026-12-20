@@ -24,9 +24,12 @@ type ComposeParams struct {
 
 // ShimParams 是 agy 包装脚本模板参数。
 type ShimParams struct {
-	RealAgy      string // 原版 agy 的绝对路径
-	ProxyAddr    string // 例如 127.0.0.1:18121
-	TerminalMode string // proxy：终端模式走代理（CA 已受信任）；direct：终端模式直连
+	RealAgy         string // 原版 agy 的绝对路径
+	ProxyAddr       string // 例如 127.0.0.1:18121
+	TerminalMode    string // proxy：终端模式走代理（CA 已受信任）；direct：终端模式直连
+	RemoteMode      bool   // true：通过客户端 agent 连接中心网关
+	ClientConfigDir string // 远程客户端配置目录
+	AgentBinary     string // 远程 agent 使用的 agy-rotate 二进制
 }
 
 // ShimMarker 出现在生成的包装脚本里，用来识别脚本是不是本工具写的。
@@ -46,6 +49,12 @@ func ParseShim(script []byte) (p ShimParams, ok bool) {
 			p.ProxyAddr = unshq(v)
 		case "TERMINAL_MODE":
 			p.TerminalMode = unshq(v)
+		case "REMOTE_MODE":
+			p.RemoteMode = unshq(v) == "1"
+		case "CLIENT_CONFIG":
+			p.ClientConfigDir = unshq(v)
+		case "AGENT_BINARY":
+			p.AgentBinary = unshq(v)
 		}
 	}
 	return p, true

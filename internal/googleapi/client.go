@@ -47,6 +47,9 @@ const (
 
 // Client 调用 Google OAuth 与 Cloud Code 接口。New 之后各字段可以覆盖（测试指向 httptest）。
 type Client struct {
+	// ClientID is the OAuth client ID used for token and authorization requests.
+	// Empty keeps the built-in agy-compatible client ID.
+	ClientID     string
 	HTTP         *http.Client // 默认 30s 超时、不走环境代理
 	ClientSecret string
 	TokenURL     string // 默认 https://oauth2.googleapis.com/token
@@ -63,6 +66,7 @@ var (
 // New 返回使用默认地址的客户端。
 func New(clientSecret string) *Client {
 	return &Client{
+		ClientID:     ClientID,
 		HTTP:         newHTTPClient(),
 		ClientSecret: clientSecret,
 		TokenURL:     "https://oauth2.googleapis.com/token",
@@ -86,6 +90,23 @@ func CLIUserAgent() string {
 }
 
 // NewPKCE 生成 OAuth state 和 PKCE code_verifier，都是 URL 安全的随机串。
+
+func (c *Client) oauthClientID() string {
+	if strings.TrimSpace(c.ClientID) != "" {
+		return strings.TrimSpace(c.ClientID)
+	}
+	return ClientID
+}
+
+// NewWithOAuthProfile creates a client with the ID and secret discovered from a native agy installation.
+func NewWithOAuthProfile(clientID, clientSecret string) *Client {
+	c := New(clientSecret)
+	if strings.TrimSpace(clientID) != "" {
+		c.ClientID = strings.TrimSpace(clientID)
+	}
+	return c
+}
+
 func NewPKCE() (state, verifier string) {
 	return randomString(16), randomString(32)
 }
@@ -101,7 +122,7 @@ func (c *Client) AuthCodeURL(state, verifier, redirectURI, loginHint string) str
 	sum := sha256.Sum256([]byte(verifier))
 	v := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {ClientID},
+		"client_id":             {c.oauthClientID()},
 		"redirect_uri":          {redirectURI},
 		"state":                 {state},
 		"code_challenge":        {base64.RawURLEncoding.EncodeToString(sum[:])},
@@ -145,7 +166,7 @@ func (c *Client) Exchange(ctx context.Context, code, verifier, redirectURI strin
 
 // token 向 TokenURL 发 form 请求。secrets 是表单里的敏感值，出错时从响应体里抹掉。
 func (c *Client) token(ctx context.Context, form url.Values, secrets ...string) (model.OAuthToken, error) {
-	form.Set("client_id", ClientID)
+	form.Set("client_id", c.oauthClientID())
 	form.Set("client_secret", c.ClientSecret)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
