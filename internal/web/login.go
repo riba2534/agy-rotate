@@ -145,15 +145,6 @@ func (s *server) completeLogin(r *http.Request, sess loginSession, q url.Values)
 	return view, http.StatusOK, nil
 }
 
-// statusNames 是账号状态的中文名，与前端保持一致。
-var statusNames = map[model.Status]string{
-	model.StatusActive:             "可用",
-	model.StatusValidationRequired: "需验证",
-	model.StatusTOSSuspended:       "已停用",
-	model.StatusReauthRequired:     "需重新授权",
-	model.StatusError:              "检查失败",
-}
-
 // resultPage 渲染回调结果页：errMsg 非空表示失败，否则展示新加入的账号。
 func (s *server) resultPage(w http.ResponseWriter, status int, errMsg string, acc *model.AccountView) {
 	data := struct {
@@ -163,10 +154,7 @@ func (s *server) resultPage(w http.ResponseWriter, status int, errMsg string, ac
 		Detail string
 	}{Error: errMsg}
 	if acc != nil {
-		data.Email, data.Status, data.Detail = acc.Email, statusNames[acc.Status], acc.StatusDetail
-		if data.Status == "" {
-			data.Status = string(acc.Status)
-		}
+		data.Email, data.Status, data.Detail = acc.Email, acc.Status.Label(), acc.StatusDetail
 	}
 	s.renderPage(w, status, "result.html", data)
 }

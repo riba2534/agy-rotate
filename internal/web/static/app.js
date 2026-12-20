@@ -15,6 +15,7 @@ const STATUS = {
   reauth_required: { text: '需重新授权', tone: 'bad' },
   error: { text: '检查失败', tone: 'bad' },
 };
+const statusOf = (s) => STATUS[s] || { text: s || '未知', tone: 'neutral' };
 const EVENT_KINDS = { switch: '换号', cooldown: '冷却', status: '状态变化', account: '账号', error: '错误' };
 const WINDOWS = { '5h': '5 小时', weekly: '周' };
 const LEVEL_TEXT = { ok: '充足', low: '偏低', empty: '耗尽' };
@@ -246,7 +247,7 @@ function accountCell(a) {
 }
 
 function statusCell(a) {
-  const st = STATUS[a.status] || { text: a.status || '未知', tone: 'neutral' };
+  const st = statusOf(a.status);
   const link = a.status === 'validation_required' ? safeURL(a.validationUrl) : '';
   return el('div', { class: 'status' },
     el('div', { class: 'badges' },
@@ -452,8 +453,7 @@ async function pollLogin(st) {
     return;
   }
   const acc = r.account || {};
-  const st2 = STATUS[acc.status] || { text: acc.status || '未知' };
-  showAddResult('ok', `已添加 ${accountLabel(acc)}，状态：${st2.text}`);
+  showAddResult('ok', `已添加 ${accountLabel(acc)}，状态：${statusOf(acc.status).text}`);
   loadState();
 }
 

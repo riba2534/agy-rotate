@@ -79,7 +79,7 @@ func (p *Pool) eligible(email string, g model.Group, skip map[string]bool, now t
 	rem, ok = a.Quota.Remaining(g, now)
 	switch {
 	case !ok:
-		return 0, "没有" + groupName(g) + "额度"
+		return 0, "没有" + g.Label() + "额度"
 	case rem <= 0:
 		return 0, "额度已用尽"
 	}
@@ -119,12 +119,12 @@ func (p *Pool) choose(g model.Group, skip map[string]bool, keepAny, commit bool,
 	p.current[g] = best.Email
 	to := fmt.Sprintf("%s（%s）", best.Email, remText(best, bestRem))
 	if cur == "" {
-		return best.Email, fmt.Sprintf("%s：没有当前账号，选用 %s", groupName(g), to)
+		return best.Email, fmt.Sprintf("%s：没有当前账号，选用 %s", g.Label(), to)
 	}
 	if why == "" {
 		why = fmt.Sprintf("剩余 %s，低于阈值 %s", pct(curRem), pct(p.threshold))
 	}
-	return best.Email, fmt.Sprintf("%s：%s %s，切到 %s", groupName(g), cur, why, to)
+	return best.Email, fmt.Sprintf("%s：%s %s，切到 %s", g.Label(), cur, why, to)
 }
 
 func remText(a *model.Account, rem float64) string {
@@ -312,5 +312,5 @@ func (p *Pool) cooldown(email string, g model.Group, until time.Time, reason str
 	p.mu.Unlock()
 	p.saveCooldown(k)
 	p.addEvent(model.EventCooldown, email, g,
-		fmt.Sprintf("%s：%s 冷却 %s（%s）", groupName(g), email, fmtDur(until.Sub(now)), reason))
+		fmt.Sprintf("%s：%s 冷却 %s（%s）", g.Label(), email, fmtDur(until.Sub(now)), reason))
 }

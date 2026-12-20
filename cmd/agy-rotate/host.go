@@ -332,25 +332,11 @@ func cmdLogin(ctx context.Context, args []string) error {
 
 // ---------------------------------------------------------------- status
 
-var groupNames = map[model.Group]string{model.GroupGemini: "Gemini 组", model.Group3P: "Claude/GPT 组"}
-
 func statusText(s model.Status, enabled bool) string {
 	if !enabled {
 		return "已禁用"
 	}
-	switch s {
-	case model.StatusActive:
-		return "可用"
-	case model.StatusValidationRequired:
-		return "需验证"
-	case model.StatusTOSSuspended:
-		return "已停用"
-	case model.StatusReauthRequired:
-		return "需重新授权"
-	case model.StatusError:
-		return "检查失败"
-	}
-	return string(s)
+	return s.Label()
 }
 
 func cmdStatus(ctx context.Context, args []string) error {
@@ -373,7 +359,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 		if cur == "" {
 			cur = "（未选定）"
 		}
-		fmt.Printf("%s当前：%s\n", groupNames[g], cur)
+		fmt.Printf("%s当前：%s\n", g.Label(), cur)
 	}
 	fmt.Println()
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -386,7 +372,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 		}
 		var cds []string
 		for _, c := range a.Cooldowns {
-			cds = append(cds, fmt.Sprintf("%s 至 %s", groupNames[c.Group], c.Until.Local().Format("01-02 15:04")))
+			cds = append(cds, fmt.Sprintf("%s 至 %s", c.Group.Label(), c.Until.Local().Format("01-02 15:04")))
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
 			statusText(a.Status, a.Enabled), a.Email, a.Note,

@@ -136,3 +136,21 @@ func TestParseRetryHint(t *testing.T) {
 		t.Fatalf("delay should be capped, got %v", h.Delay)
 	}
 }
+
+func TestTruncate(t *testing.T) {
+	cases := []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"abc", 5, "abc"},
+		{"abcdef", 3, "abc"},
+		{"ab中文", 4, "ab"}, // 不切断 3 字节的“中”
+		{"ab中文", 5, "ab中"},
+	}
+	for _, c := range cases {
+		if got := Truncate(c.in, c.n); got != c.want {
+			t.Errorf("Truncate(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
+		}
+	}
+}

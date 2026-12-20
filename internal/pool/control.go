@@ -190,7 +190,7 @@ func (p *Pool) SetCurrent(ctx context.Context, email string) error {
 			continue
 		}
 		p.current[g] = email
-		d := fmt.Sprintf("%s：手动切到 %s", groupName(g), email)
+		d := fmt.Sprintf("%s：手动切到 %s", g.Label(), email)
 		if old != "" {
 			d += "（原为 " + old + "）"
 		}
@@ -262,7 +262,7 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 	detail := "删除账号 " + email
 	for _, g := range cleared {
 		p.saveCurrent(g)
-		detail += "，" + groupName(g) + "暂无当前账号"
+		detail += "，" + g.Label() + "暂无当前账号"
 	}
 	p.addEvent(model.EventAccount, email, "", detail)
 	return nil
