@@ -64,7 +64,7 @@ func (p *Pool) runCheck(ctx context.Context, email string, full bool) error {
 			a.TierID, a.TierName, a.PaidTier, a.ValidationURL = ca.TierID, ca.TierName, ca.PaidTier, ca.ValidationURL
 		}
 		if ca.ValidationURL != "" {
-			p.setStatus(email, model.StatusValidationRequired, "Google 要求人工验证，打开验证链接完成后点复查", apply)
+			p.setStatus(email, model.StatusValidationRequired, "Google 要求人工验证", apply)
 			return nil
 		}
 		if err := p.update(email, apply); errors.Is(err, model.ErrNotFound) {
