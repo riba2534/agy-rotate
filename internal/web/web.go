@@ -48,6 +48,7 @@ type Config struct {
 	AllowedHosts []string      // Host 头白名单，默认由 PublicURL 推出 + localhost/127.0.0.1 同端口
 	AdminAuth    *auth.Manager // 非空时启用管理员登录和 Cookie 会话
 	GatewayAdmin http.Handler  // 可选的机器、会话和网关管理 API
+	Gateway      http.Handler  // 可选的远程网关 API，使用机器 token 自己认证
 	Log          *slog.Logger
 }
 
@@ -115,6 +116,9 @@ func (s *server) routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("GET /ca.pem", s.caPEM)
+	if s.cfg.Gateway != nil {
+		mux.Handle("/gateway/", s.cfg.Gateway)
+	}
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		st, err := ctl.State(r.Context())
 		s.reply(w, r, st, err)
@@ -127,7 +131,7 @@ func (s *server) routes() http.Handler {
 		mux.Handle("POST /api/auth/logout", s.authMutation(s.authLogout))
 		mux.HandleFunc("GET /api/auth/me", s.authMe)
 		if s.cfg.GatewayAdmin != nil {
-			mux.Handle("/api/admin/", s.authenticated(s.cfg.GatewayAdmin))
+			mux.Handle("/api/admin/", s.authenticatedAdmin(s.cfg.GatewayAdmin))
 		}
 	}
 
@@ -174,7 +178,7 @@ func (s *server) routes() http.Handler {
 }
 
 func (s *server) publicPath(path string) bool {
-	return path == "/healthz" || path == "/login" || path == "/oauth-callback" ||
+	return path == "/healthz" || path == "/login" || path == "/oauth-callback" || strings.HasPrefix(path, "/gateway/") ||
 		path == "/api/auth/login" || path == "/api/auth/me" || strings.HasPrefix(path, "/static/")
 }
 
@@ -186,6 +190,16 @@ func (s *server) authenticated(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *server) authenticatedAdmin(next http.Handler) http.Handler {
+	return s.authenticated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.cfg.AdminAuth.CSRFOK(r) {
+			writeError(w, http.StatusForbidden, "缺少或无效的 CSRF token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
 }
 
 func (s *server) authMutation(next http.HandlerFunc) http.Handler {
