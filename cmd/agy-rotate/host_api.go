@@ -9,6 +9,7 @@ import (
 	"github.com/riba2534/agy-rotate/internal/fsutil"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +35,9 @@ func proxyAddr() string {
 	if value := deploymentEnvValue("AGY_ROTATE_PROXY_ADDR"); value != "" {
 		return value
 	}
+	if value := deploymentProxyAddr(); value != "" {
+		return value
+	}
 	return fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)
 }
 
@@ -43,6 +47,26 @@ func proxyAddr() string {
 func deploymentEnvValue(key string) string {
 	path := filepath.Join(homeDir(), ".config", "agy-rotate-docker", ".env")
 	return strings.TrimSpace(readEnvFile(path)[key])
+}
+
+func deploymentProxyAddr() string {
+	path := filepath.Join(homeDir(), ".config", "agy-rotate-docker", "compose.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok || key != "AGY_ROTATE_PROXY_LISTEN" {
+			continue
+		}
+		value = strings.Trim(strings.TrimSpace(value), "\"'")
+		_, port, err := net.SplitHostPort(value)
+		if err == nil && port != "" {
+			return net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	return ""
 }
 
 // localHTTP 访问本机服务，不走环境变量里的代理。
