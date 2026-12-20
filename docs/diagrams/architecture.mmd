@@ -1,0 +1,24 @@
+flowchart LR
+    user[开发者或 Agent 客户端]
+    agy[agy CLI]
+    shim[agy shim]
+    agent[远程本地 agent]
+    center[中心 agy-rotate]
+    web[Web 看板与管理 API]
+    gateway[远程网关 API]
+    lease[会话租约调度器]
+    pool[账号池]
+    db[(SQLite)]
+    google[Google OAuth 与 Cloud Code]
+
+    user --> agy
+    agy --> shim
+    shim --> agent
+    agent -->|HTTPS 流式转发| gateway
+    shim -->|本机模式| center
+    center --> web
+    gateway --> lease
+    lease --> pool
+    web --> pool
+    pool --> db
+    pool --> google
