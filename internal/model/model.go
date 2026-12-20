@@ -230,5 +230,8 @@ type State struct {
 // ErrNotFound 表示账号不存在。
 var ErrNotFound = errors.New("账号不存在")
 
+// ErrInvalid 表示调用方传入的参数无效（看板 API 对应 HTTP 400），用 fmt.Errorf("%w: …", ErrInvalid) 包装说明。
+var ErrInvalid = errors.New("参数无效")
+
 // ErrNoAccount 表示没有任何可用账号能承接这个请求。
 var ErrNoAccount = errors.New("没有可用账号")

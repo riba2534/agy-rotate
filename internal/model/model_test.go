@@ -154,3 +154,21 @@ func TestTruncate(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyHTTPOnlyTrusts403(t *testing.T) {
+	echo := `{"error":{"code":400,"message":"invalid argument near: TOS_VIOLATION VALIDATION_REQUIRED","status":"INVALID_ARGUMENT"}}`
+	for _, status := range []int{400, 429, 500, 503} {
+		if st, ok := ClassifyHTTP(status, echo); ok {
+			t.Fatalf("HTTP %d 不应判定账号问题，得到 %q", status, st)
+		}
+	}
+	if st, ok := ClassifyHTTP(403, `{"error":{"details":[{"reason":"VALIDATION_REQUIRED"}]}}`); !ok || st != StatusValidationRequired {
+		t.Fatalf("403 VALIDATION_REQUIRED → (%q,%v)", st, ok)
+	}
+	if st, ok := ClassifyHTTP(403, `{"error":{"message":"This service has been disabled in this account for violation of Terms of Service."}}`); !ok || st != StatusTOSSuspended {
+		t.Fatalf("403 ToS → (%q,%v)", st, ok)
+	}
+	if _, ok := StatusForError(&APIError{Status: 400, Body: "TOS_VIOLATION"}); ok {
+		t.Fatal("StatusForError 不应把 400 判定为账号问题")
+	}
+}

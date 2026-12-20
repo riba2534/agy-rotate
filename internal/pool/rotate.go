@@ -234,7 +234,7 @@ func (p *Pool) Report(ctx context.Context, at model.Attempt) bool {
 		p.cooldown(at.Email, g, now.Add(authCooldown), "刷新令牌后仍返回 401")
 		return true
 	}
-	if st, ok := model.ClassifyBody(string(at.Body)); ok {
+	if st, ok := model.ClassifyHTTP(at.Status, string(at.Body)); ok {
 		p.setStatus(at.Email, st, fmt.Sprintf("%s 返回 HTTP %d", at.Method, at.Status), nil)
 		return true
 	}
