@@ -263,25 +263,13 @@ func (s *server) reply(w http.ResponseWriter, r *http.Request, v any, err error)
 		if status >= http.StatusInternalServerError {
 			s.log.Warn("web: 请求失败", "method", r.Method, "path", r.URL.Path, "err", err)
 		}
-		writeError(w, status, publicMessage(err))
+		writeError(w, status, model.PublicMessage(err))
 		return
 	}
 	if v == nil {
 		v = map[string]bool{"ok": true}
 	}
 	writeJSON(w, http.StatusOK, v)
-}
-
-// publicMessage 是返回给浏览器的错误说明。错误链里有 *model.APIError 时，去掉其中上游的原始响应体，
-// 只保留操作、状态码、原因和 message；完整错误只进日志。其余错误都是本进程生成的说明，原样返回。
-func publicMessage(err error) string {
-	msg := err.Error()
-	if ae, ok := errors.AsType[*model.APIError](err); ok && ae.Body != "" {
-		safe := *ae
-		safe.Body = ""
-		msg = strings.Replace(msg, ae.Error(), strings.TrimSpace(safe.Error()), 1)
-	}
-	return msg
 }
 
 // decodeJSON 读取不超过 limit 字节的 JSON 请求体。失败时已写回错误响应，返回 false。

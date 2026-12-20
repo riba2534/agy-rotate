@@ -357,6 +357,7 @@ func TestControllerErrors(t *testing.T) {
 	}{
 		{fmt.Errorf("pool: %w", model.ErrNotFound), http.StatusNotFound, false},
 		{fmt.Errorf("%w: 账号邮箱为空", model.ErrInvalid), http.StatusBadRequest, false},
+		{fmt.Errorf("%w，这个号的订阅是「Google AI Pro · Trial」", model.ErrNotPaid), http.StatusBadRequest, false},
 		{&model.APIError{Op: "retrieveUserQuotaSummary", Status: 500, Message: "boom"}, http.StatusBadGateway, true},
 		{errors.New("磁盘满了"), http.StatusInternalServerError, true},
 	}
