@@ -48,9 +48,11 @@ function el(tag, props, ...children) {
 
 // api 是唯一发请求的地方，统一带上 X-Agy-Rotate 头（改状态的接口要求它，查询接口忽略它）。
 async function api(method, path, body) {
+  const csrf = document.cookie.split(';').map((x) => x.trim()).find((x) => x.startsWith('agy_rotate_csrf='))?.slice('agy_rotate_csrf='.length) || '';
+  const csrfHeader = csrf ? { 'X-Agy-CSRF': decodeURIComponent(csrf) } : {};
   const res = await fetch(path, {
     method,
-    headers: { 'X-Agy-Rotate': '1', 'Content-Type': 'application/json' },
+    headers: { 'X-Agy-Rotate': '1', 'Content-Type': 'application/json', ...csrfHeader },
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: 'no-store',
   });

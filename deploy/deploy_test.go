@@ -23,6 +23,18 @@ func TestComposeRendersPortsOnLoopback(t *testing.T) {
 	}
 }
 
+func TestComposeRendersRemoteGatewaySettings(t *testing.T) {
+	out, err := Compose(ComposeParams{Image: "agy-rotate:local", WebPort: 18130, ProxyPort: 18131, TZ: "Asia/Singapore", PublicURL: "https://agy.home.example:23333", RemoteEnabled: true, SessionIdle: "30m", AllowedTargets: "daily-cloudcode-pa.googleapis.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"AGY_ROTATE_PUBLIC_URL: https://agy.home.example:23333", "AGY_ROTATE_REMOTE_ENABLED: true", "AGY_ROTATE_SESSION_IDLE: 30m", "AGY_ROTATE_ALLOWED_TARGETS: daily-cloudcode-pa.googleapis.com"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("compose 缺少 %q", want)
+		}
+	}
+}
+
 // runShim 用假的原版 agy（打印参数和 HTTPS_PROXY）执行包装脚本。
 func runShim(t *testing.T, proxyAddr, mode string, env []string, args ...string) string {
 	t.Helper()
