@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/riba2534/agy-rotate/internal/auth"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
@@ -41,10 +42,13 @@ const (
 type Config struct {
 	Ctl          model.Controller
 	OAuth        model.OAuthFlow
-	PublicURL    string   // 浏览器访问看板的地址，例如 http://127.0.0.1:18120；OAuth redirect_uri = PublicURL + "/oauth-callback"
-	CAPEM        []byte   // 本地 CA 证书，供 /ca.pem 下载
-	ProxyAddr    string   // 例如 127.0.0.1:18121，仅用于页面上的接入说明
-	AllowedHosts []string // Host 头白名单，默认由 PublicURL 推出 + localhost/127.0.0.1 同端口
+	PublicURL    string        // 浏览器访问看板的地址，例如 http://127.0.0.1:18120；OAuth redirect_uri = PublicURL + "/oauth-callback"
+	CAPEM        []byte        // 本地 CA 证书，供 /ca.pem 下载
+	ProxyAddr    string        // 例如 127.0.0.1:18121，仅用于页面上的接入说明
+	AllowedHosts []string      // Host 头白名单，默认由 PublicURL 推出 + localhost/127.0.0.1 同端口
+	AdminAuth    *auth.Manager // 非空时启用管理员登录和 Cookie 会话
+	GatewayAdmin http.Handler  // 可选的机器、会话和网关管理 API
+	Gateway      http.Handler  // 可选的远程网关 API，使用机器 token 自己认证
 	Log          *slog.Logger
 }
 
@@ -112,16 +116,32 @@ func (s *server) routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("GET /ca.pem", s.caPEM)
+	if s.cfg.Gateway != nil {
+		mux.Handle("/gateway/", s.cfg.Gateway)
+	}
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		st, err := ctl.State(r.Context())
 		s.reply(w, r, st, err)
 	})
 	mux.HandleFunc("GET /api/login/{state}", s.loginStatus)
 	mux.HandleFunc("GET /oauth-callback", s.oauthCallback)
+	if s.cfg.AdminAuth != nil {
+		mux.HandleFunc("GET /login", s.loginPage)
+		mux.HandleFunc("POST /api/auth/login", s.authLogin)
+		mux.Handle("POST /api/auth/logout", s.authMutation(s.authLogout))
+		mux.HandleFunc("GET /api/auth/me", s.authMe)
+		if s.cfg.GatewayAdmin != nil {
+			mux.Handle("/api/admin/", s.authenticatedAdmin(s.cfg.GatewayAdmin))
+		}
+	}
 
 	// 以下接口改变状态：只接受 POST/DELETE（方法不对时 ServeMux 回 405），并且必须带 X-Agy-Rotate: 1。
 	mutate := func(pattern string, h http.HandlerFunc) {
-		mux.Handle(pattern, requireCSRFHeader(h))
+		if s.cfg.AdminAuth != nil {
+			mux.Handle(pattern, s.authMutation(h))
+		} else {
+			mux.Handle(pattern, requireCSRFHeader(h))
+		}
 	}
 	mutate("POST /api/accounts/{email}/refresh", s.accountAction(ctl.RefreshQuota))
 	mutate("POST /api/accounts/{email}/recheck", s.accountAction(ctl.Recheck))
@@ -145,8 +165,45 @@ func (s *server) routes() http.Handler {
 			writeError(w, http.StatusForbidden, "Host 不在白名单里")
 			return
 		}
+		if s.cfg.AdminAuth != nil && !s.publicPath(r.URL.Path) && !s.cfg.AdminAuth.Authorized(r) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeError(w, http.StatusUnauthorized, "请先登录管理后台")
+				return
+			}
+			http.Redirect(w, r, "/login", http.StatusFound)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func (s *server) publicPath(path string) bool {
+	return path == "/healthz" || path == "/login" || path == "/oauth-callback" || strings.HasPrefix(path, "/gateway/") ||
+		path == "/api/auth/login" || path == "/api/auth/me" || strings.HasPrefix(path, "/static/")
+}
+
+func (s *server) authenticated(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AdminAuth == nil || !s.cfg.AdminAuth.Authorized(r) {
+			writeError(w, http.StatusUnauthorized, "请先登录管理后台")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *server) authenticatedAdmin(next http.Handler) http.Handler {
+	return s.authenticated(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.cfg.AdminAuth.CSRFOK(r) {
+			writeError(w, http.StatusForbidden, "缺少或无效的 CSRF token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+}
+
+func (s *server) authMutation(next http.HandlerFunc) http.Handler {
+	return s.authenticated(requireCSRFHeaderWithAuth(s.cfg.AdminAuth, next))
 }
 
 // requireCSRFHeader 拒绝没有 X-Agy-Rotate: 1 的请求。浏览器跨站请求带不了自定义头。
@@ -157,6 +214,16 @@ func requireCSRFHeader(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func requireCSRFHeaderWithAuth(a *auth.Manager, next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a == nil || !a.CSRFOK(r) {
+			writeError(w, http.StatusForbidden, "缺少或无效的 CSRF token")
+			return
+		}
+		next(w, r)
 	})
 }
 

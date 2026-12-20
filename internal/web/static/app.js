@@ -1,522 +1,172 @@
-// agy-rotate 看板前端：无构建步骤、无外部依赖。所有数据都用 textContent 渲染。
 'use strict';
 
 const POLL_MS = 10000;
 const LOGIN_POLL_MS = 2000;
-
-const GROUPS = [
-  { id: 'gemini', name: 'Gemini 组', short: 'Gemini' },
-  { id: '3p', name: 'Claude/GPT 组', short: 'Claude/GPT' },
-];
-const STATUS = {
-  active: { text: '可用', tone: 'ok' },
-  validation_required: { text: '需验证', tone: 'warn' },
-  tos_suspended: { text: '已停用', tone: 'bad' },
-  reauth_required: { text: '需重新授权', tone: 'bad' },
-  error: { text: '检查失败', tone: 'bad' },
-};
-const statusOf = (s) => STATUS[s] || { text: s || '未知', tone: 'neutral' };
-const EVENT_KINDS = { switch: '换号', cooldown: '冷却', status: '状态变化', account: '账号', error: '错误' };
-const WINDOWS = { '5h': '5 小时', weekly: '周' };
-const LEVEL_TEXT = { ok: '充足', low: '偏低', empty: '耗尽' };
-
-let state = null;
-let clockSkew = 0; // 服务器时间减本机时间，用于计算相对时间
-let loading = false;
-let reloadAgain = false; // 加载进行中又有人要求刷新时，结束后再加载一次
-let loginTimer = 0;
-const busy = new Set(); // 进行中的操作，key 为 "<email>|<动作>"，重绘时保持按钮禁用
-
+const GROUPS = [{id:'gemini',name:'Gemini 组',short:'Gemini'},{id:'3p',name:'Claude/GPT 组',short:'Claude/GPT'}];
+const STATUS = {active:{text:'可用',tone:'ok'},validation_required:{text:'需验证',tone:'warn'},tos_suspended:{text:'已停用',tone:'bad'},reauth_required:{text:'需重新授权',tone:'bad'},error:{text:'检查失败',tone:'bad'}};
+const EVENTS = {switch:'换号',cooldown:'冷却',status:'状态变化',account:'账号',error:'错误'};
+const WINDOWS = {'5h':'5 小时',weekly:'周'};
 const $ = (id) => document.getElementById(id);
+let state = null;
+let machines = [];
+let sessions = [];
+let clockSkew = 0;
+let loading = false;
+let loginTimer = 0;
+const busy = new Set();
 
-// el 创建元素：props 里 text 写 textContent，class 写 className，on* 绑定事件，其余写 attribute。
-// children 里的字符串作为文本节点追加，不会被当成 HTML 解析。
 function el(tag, props, ...children) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props || {})) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === 'text') e.textContent = v;
-    else if (k === 'class') e.className = v;
-    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
-    else e.setAttribute(k, v === true ? '' : String(v));
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === 'text') node.textContent = value;
+    else if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? '' : String(value));
   }
-  for (const c of children.flat()) {
-    if (c !== undefined && c !== null && c !== false && c !== '') e.append(c);
-  }
-  return e;
+  for (const child of children.flat()) if (child !== undefined && child !== null && child !== false && child !== '') node.append(child);
+  return node;
 }
+function statusOf(s) { return STATUS[s] || {text:s || '未知',tone:'neutral'}; }
+function isUsable(a) { return a.enabled && a.status === 'active'; }
+function groupName(g) { return (GROUPS.find((x) => x.id === g) || {name:g}).name; }
+function accountLabel(a) { return a.note ? `${a.note}（${a.email}）` : a.email; }
+function parseTime(value) { return value ? Date.parse(value) : NaN; }
+function now() { return Date.now() + clockSkew; }
+function pad(n) { return String(n).padStart(2, '0'); }
+function ago(time) { const t = parseTime(time); if (Number.isNaN(t)) return '—'; const seconds = Math.max(0, Math.floor((now() - t) / 1000)); if (seconds < 60) return '刚刚'; if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`; if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`; return `${Math.floor(seconds / 86400)} 天前`; }
+function clock(time) { const t = parseTime(time); if (Number.isNaN(t)) return '—'; const d = new Date(t); const today = new Date(now()); const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`; return d.toDateString() === today.toDateString() ? hm : `${d.getMonth()+1}月${d.getDate()}日 ${hm}`; }
+function span(ms) { const minutes = Math.floor(ms / 60000); if (minutes < 1) return '不到 1 分钟'; const days = Math.floor(minutes / 1440); const hours = Math.floor((minutes % 1440) / 60); if (days) return hours ? `${days} 天 ${hours} 小时` : `${days} 天`; if (hours) return `${hours} 小时 ${minutes % 60} 分`; return `${minutes} 分`; }
+function pct(value) { const p = Math.floor(value * 100); return value > 0 && p === 0 ? '<1%' : `${p}%`; }
+function safeURL(value) { try { const url = new URL(value, location.href); return ['http:','https:'].includes(url.protocol) ? url.href : ''; } catch { return ''; } }
+function csrfToken() { return decodeURIComponent(document.cookie.split(';').map((x) => x.trim()).find((x) => x.startsWith('agy_rotate_csrf='))?.slice(16) || ''); }
 
-// api 是唯一发请求的地方，统一带上 X-Agy-Rotate 头（改状态的接口要求它，查询接口忽略它）。
 async function api(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    headers: { 'X-Agy-Rotate': '1', 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: 'no-store',
-  });
-  let data = null;
-  try {
-    data = await res.json();
-  } catch {
-    // 非 JSON 响应，下面按状态码报错
-  }
-  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  const headers = {'X-Agy-Rotate':'1'};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET' && method !== 'HEAD') headers['X-Agy-CSRF'] = csrfToken();
+  const response = await fetch(path, {method, headers: {'X-Agy-Rotate': '1', ...headers}, body: body === undefined ? undefined : JSON.stringify(body), cache:'no-store'});
+  let data = null; try { data = await response.json(); } catch (_) {}
+  if (response.status === 401 && !path.startsWith('/api/auth/')) { location.href = '/login'; throw new Error('登录已过期'); }
+  if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`);
   return data;
 }
 
-// ---------- 时间与格式 ----------
-
-const serverNow = () => Date.now() + clockSkew;
-const parseTime = (s) => (s ? Date.parse(s) : NaN);
-const pad = (n) => String(n).padStart(2, '0');
-
-// span 把毫秒数写成“x 天 y 小时”“x 小时 y 分”“y 分”。
-function span(ms) {
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return '不到 1 分钟';
-  const d = Math.floor(m / 1440);
-  const h = Math.floor((m % 1440) / 60);
-  if (d > 0) return h > 0 ? `${d} 天 ${h} 小时` : `${d} 天`;
-  if (h > 0) return `${h} 小时 ${m % 60} 分`;
-  return `${m} 分`;
+function setConnection(ok, message = '') {
+  const label = ok ? '服务正常' : `连接失败${message ? `：${message}` : ''}`;
+  $('conn').className = `connection ${ok ? 'ok' : 'bad'}`;
+  $('conn-text').textContent = label;
+  $('side-status').textContent = ok ? '网关在线' : '网关异常';
+  $('side-status-dot').className = `status-dot ${ok ? 'ok' : 'bad'}`;
+  if (ok) $('updated').textContent = `更新于 ${clock(new Date().toISOString())}`;
 }
 
-function ago(t, now) {
-  if (Number.isNaN(t)) return '—';
-  const s = Math.max(0, Math.floor((now - t) / 1000));
-  if (s < 60) return '刚刚';
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
-  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
-  return `${Math.floor(s / 86400)} 天前`;
+async function ensureAuth() {
+  try { await api('GET','/api/auth/me'); return true; } catch (err) { if (String(err.message).includes('HTTP 401') || String(err.message).includes('登录')) { location.href='/login'; return false; } setConnection(false, err.message); return false; }
 }
-
-// clock 显示时刻：今天只显示时分，其他日子带上月日。
-function clock(t, now) {
-  const d = new Date(t);
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  return d.toDateString() === new Date(now).toDateString() ? hm : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
-}
-
-const fullTime = (t) => (Number.isNaN(t) ? '' : new Date(t).toLocaleString('zh-CN', { hour12: false }));
-
-function pct(r) {
-  const p = Math.floor(r * 100);
-  return r > 0 && p === 0 ? '<1%' : `${p}%`;
-}
-
-// level 按剩余比例分档：耗尽、偏低（低于 30% 或低于换号阈值）、充足。
-function level(r) {
-  if (r <= 0) return 'empty';
-  if (r < Math.max(0.3, state.threshold || 0)) return 'low';
-  return 'ok';
-}
-
-// safeURL 只放行 http(s) 链接，防止 javascript: 之类的地址进 href。
-function safeURL(u) {
-  try {
-    const p = new URL(u, location.href);
-    return p.protocol === 'https:' || p.protocol === 'http:' ? p.href : '';
-  } catch {
-    return '';
-  }
-}
-
-const groupName = (g) => (GROUPS.find((x) => x.id === g) || { name: g }).name;
-const accountLabel = (a) => (a.note ? `${a.note}（${a.email}）` : a.email);
-const isUsable = (a) => a.enabled && a.status === 'active';
-
-// ---------- 数据加载 ----------
-
 async function loadState() {
-  if (loading) {
-    reloadAgain = true;
-    return;
-  }
+  if (loading) return;
   loading = true;
   try {
-    const s = await api('GET', '/api/state');
-    clockSkew = parseTime(s.now) - Date.now() || 0;
-    s.accounts = s.accounts || [];
-    s.events = s.events || [];
-    s.current = s.current || {};
-    state = s;
-    setConn(true);
-    render();
-  } catch (err) {
-    setConn(false, err.message);
-  } finally {
-    loading = false;
-    if (reloadAgain) {
-      reloadAgain = false;
-      loadState();
-    }
+    const result = await api('GET','/api/state');
+    result.accounts = result.accounts || []; result.events = result.events || []; result.current = result.current || {};
+    state = result; clockSkew = parseTime(result.now) - Date.now() || 0; setConnection(true); renderAll();
+  } catch (err) { setConnection(false, err.message); showNotice(`暂时无法读取网关状态：${err.message}`); } finally { loading = false; }
+}
+async function loadMachines() {
+  try { machines = await api('GET','/api/admin/machines') || []; } catch (err) { machines = []; if (!String(err.message).includes('HTTP 404')) showNotice(`机器列表读取失败：${err.message}`); }
+  try { sessions = await api('GET','/api/admin/sessions') || []; } catch (_) { sessions = []; }
+  renderMachines(); renderMetrics();
+}
+
+function renderAll() { renderMetrics(); renderCurrent(); renderAccounts(); renderEvents(); renderSettings(); }
+function renderMetrics() {
+  if (!state) return;
+  const usable = state.accounts.filter(isUsable).length;
+  const attention = state.accounts.filter((a) => !isUsable(a)).length;
+  $('usable').textContent = `${usable} / ${state.accounts.length}`;
+  $('usable-sub').textContent = attention ? `${attention} 个需要处理` : '全部账号正常';
+  $('active-sessions').textContent = String(sessions.filter((s) => !s.released_at && !s.releasedAt).length);
+  $('machine-count').textContent = String(machines.length);
+  $('machine-sub').textContent = machines.length ? `${machines.filter((m) => m.enabled).length} 台已启用` : '还没有接入机器';
+  $('threshold-value').textContent = `${Math.round((state.threshold || 0) * 100)}%`;
+  $('acc-count').textContent = `${usable} 个可用 · 共 ${state.accounts.length} 个`;
+}
+function renderCurrent() {
+  const list = $('current-accounts'); list.replaceChildren();
+  if (!state) return;
+  for (const group of GROUPS) {
+    const email = state.current[group.id]; const account = state.accounts.find((a) => a.email === email);
+    list.append(el('div',{class:'current-row'},el('span',{class:'current-label'},group.name),el('div',{class:'current-account'},el('strong',null,account ? account.note || account.email : email || '未选定'),account?.note ? el('span',{class:'muted mono small'},account.email) : null),account ? el('span',{class:'current-quota'},`剩余 ${groupRemaining(account,group.id) === null ? '未知' : pct(groupRemaining(account,group.id))}`) : null));
   }
 }
-
-function setConn(ok, msg) {
-  $('conn').className = ok ? 'conn ok' : 'conn bad';
-  $('conn-text').textContent = ok ? '服务正常' : `连接失败：${msg}`;
-  if (ok) $('updated').textContent = `更新于 ${clock(Date.now(), Date.now())}`;
+function groupRemaining(account, group, timestamp = now()) {
+  const quota = account.quota?.groups?.find((item) => item.group === group); if (!quota) return null; let remaining = 1;
+  for (const bucket of quota.buckets || []) { const reset = parseTime(bucket.resetTime); if (Number.isNaN(reset) || reset > timestamp) remaining = Math.min(remaining, Number(bucket.remaining) || 0); }
+  return Math.max(0, remaining);
 }
-
-// ---------- 渲染 ----------
-
-function render() {
-  const now = serverNow();
-  renderSummary(now);
-  renderAccounts(now);
-  renderEvents(now);
+function quotaLevel(value) { if (value <= 0) return 'empty'; if (value < Math.max(0.3,state?.threshold || 0)) return 'low'; return 'ok'; }
+function quotaCell(account, group) {
+  const quota = account.quota?.groups?.find((item) => item.group === group);
+  if (!quota) return el('span',{class:'muted small'},'暂无数据');
+  const buckets = [...(quota.buckets || [])].sort((a,b) => (a.window === '5h' ? -1 : 1) - (b.window === '5h' ? -1 : 1));
+  return el('div',{class:'quota-stack'},buckets.map((bucket) => { const value = Math.min(1,Math.max(0,Number(bucket.remaining) || 0)); const level = quotaLevel(value); const reset = parseTime(bucket.resetTime); const resetText = !Number.isNaN(reset) && reset > now() ? `${span(reset-now())}后重置` : ''; return el('div',{class:`quota-line ${level}`,title:`${WINDOWS[bucket.window] || bucket.window} 剩余 ${pct(value)}`},el('span',{class:'quota-name'},WINDOWS[bucket.window] || bucket.window || bucket.bucketId),el('span',{class:'quota-track'},el('span',{class:'quota-fill',style:`width:${(value*100).toFixed(1)}%` })),el('span',{class:'quota-pct'},pct(value)),el('span',{class:'quota-reset muted'},resetText)); }));
 }
-
-function renderSummary(now) {
-  const accounts = state.accounts;
-  for (const g of GROUPS) {
-    const email = state.current[g.id] || '';
-    const acc = accounts.find((a) => a.email === email);
-    $(`cur-${g.id}`).textContent = acc ? acc.note || acc.email : email || '未选定';
-    const sub = $(`cur-${g.id}-sub`);
-    sub.replaceChildren();
-    if (acc) {
-      if (acc.note) sub.append(acc.email, ' · ');
-      const r = groupRemaining(acc, g.id, now);
-      sub.append(r === null ? '额度未知' : `剩余 ${pct(r)}`);
-    }
-  }
-  const usable = accounts.filter(isUsable).length;
-  const needValidation = accounts.filter((a) => a.status === 'validation_required').length;
-  $('usable').textContent = `${usable} / ${accounts.length}`;
-  $('usable-sub').textContent = needValidation ? `需验证 ${needValidation} 个` : '';
-
-  const input = $('threshold');
-  if (document.activeElement !== input) input.value = String(Math.round(state.threshold * 100));
-
-  const alert = $('alert');
-  if (accounts.length > 0 && usable === 0) {
-    alert.textContent = '没有可用账号：代理会对所有请求返回 503。请验证或重新授权账号。';
-    alert.hidden = false;
-  } else {
-    alert.hidden = true;
-  }
+function renderAccounts() {
+  if (!state) return;
+  const query = ($('account-search')?.value || '').trim().toLowerCase(); const filter = $('account-filter')?.value || 'all';
+  const filtered = state.accounts.filter((account) => { const haystack = `${account.email} ${account.note || ''} ${statusOf(account.status).text}`.toLowerCase(); if (query && !haystack.includes(query)) return false; if (filter === 'usable' && !isUsable(account)) return false; if (filter === 'disabled' && account.enabled) return false; if (filter === 'attention' && isUsable(account)) return false; return true; });
+  const usable = filtered.filter(isUsable); const unusable = filtered.filter((a) => !isUsable(a));
+  $('accounts').replaceChildren(...usable.map(accountRow)); $('unusable').replaceChildren(...unusable.map(accountRow));
+  $('unusable-head').hidden = unusable.length === 0; $('unusable-title').textContent = `不可用账号（${unusable.length}）`;
+  $('unusable-summary').textContent = unusable.map((a) => a.enabled ? statusOf(a.status).text : '已禁用').join(' · ');
+  $('empty').hidden = filtered.length > 0; applyUnusableOpen();
 }
-
-// groupRemaining 返回分组各窗口剩余的最小值（过了重置时间的窗口按 100% 算）；没有数据时返回 null。
-function groupRemaining(a, gid, now) {
-  const gq = a.quota && (a.quota.groups || []).find((x) => x.group === gid);
-  if (!gq) return null;
-  let r = 1;
-  for (const b of gq.buckets || []) r = Math.min(r, windowRemaining(b, now));
-  return Math.max(0, r);
+function accountRow(account) {
+  const status = statusOf(account.status); const isCurrent = (account.currentFor || []).length > 0; const rc = account.requests24h || {total:0,errors:0}; const path = `/api/accounts/${encodeURIComponent(account.email)}`;
+  return el('tr',{class:`${isCurrent ? 'current-row-table ' : ''}${account.enabled ? '' : 'disabled-row'}`},el('td',{class:'primary-cell'},el('strong',null,account.note || account.email),account.note ? el('span',{class:'muted mono small'},account.email) : null, isCurrent ? el('span',{class:'tag accent-tag'},(account.currentFor || []).map(groupName).join(' · ')) : null),el('td',null,el('span',{class:`badge ${status.tone}`},status.text),account.enabled ? null : el('span',{class:'badge neutral'},'已禁用'),account.status === 'validation_required' && safeURL(account.validationUrl) ? el('a',{class:'inline-link',href:safeURL(account.validationUrl),target:'_blank',rel:'noopener noreferrer'},'去验证 ↗') : null),el('td',null,quotaCell(account,'gemini')),el('td',null,quotaCell(account,'3p')),el('td',{class:'numeric'},String(rc.total),rc.errors ? el('span',{class:'danger-text'},` · ${rc.errors} 错误`) : null),el('td',{class:'numeric muted',title:account.checkedAt || ''},ago(account.checkedAt)),el('td',null,accountActions(account,path)));
 }
-
-function windowRemaining(b, now) {
-  const reset = parseTime(b.resetTime);
-  return !Number.isNaN(reset) && reset <= now ? 1 : b.remaining || 0;
+function accountActions(account,path) {
+  const currentAll = GROUPS.every((group) => (account.currentFor || []).includes(group.id));
+  return el('div',{class:'row-actions'},actionButton('设为当前','POST',`${path}/current`,undefined,{disabled:!isUsable(account)||currentAll}),actionButton('刷新额度','POST',`${path}/refresh`),actionButton('重新检查','POST',`${path}/recheck`),actionButton(account.enabled ? '禁用' : '启用','POST',`${path}/enabled`,{enabled:!account.enabled}),actionButton('删除','DELETE',path,undefined,{danger:true,confirm:`确定删除账号 ${account.email}？` }));
 }
-
-// 账号分两段：可用且启用的照常显示；其余放进默认折叠的“不可用账号”区域，展开状态记在 localStorage。
-function renderAccounts(now) {
-  const accounts = state.accounts;
-  const usable = accounts.filter(isUsable);
-  const unusable = accounts.filter((a) => !isUsable(a));
-  $('acc-count').textContent = accounts.length ? `可用 ${usable.length} 个，共 ${accounts.length} 个` : '';
-  $('empty').hidden = accounts.length > 0;
-  $('accounts').replaceChildren(...usable.map((a) => accountRow(a, now)));
-  $('unusable').replaceChildren(...unusable.map((a) => accountRow(a, now)));
-  $('unusable-head').hidden = unusable.length === 0;
-  $('unusable-title').textContent = `不可用账号（${unusable.length}）`;
-  const counts = new Map();
-  for (const a of unusable) {
-    const label = a.enabled ? statusOf(a.status).text : '已禁用';
-    counts.set(label, (counts.get(label) || 0) + 1);
-  }
-  $('unusable-summary').textContent = [...counts].map(([label, n]) => `${label} ${n}`).join(' · ');
-  applyUnusableOpen();
-}
+function actionButton(label,method,path,body,options={}) { const key = `${method}:${path}:${label}`; return el('button',{class:`button tiny ${options.danger ? 'danger' : 'ghost'}`,type:'button',disabled:Boolean(options.disabled || busy.has(key)),onclick:async (event)=>{ if(options.confirm && !window.confirm(options.confirm)) return; busy.add(key); event.currentTarget.disabled=true; try { await api(method,path,body); toast(`${label}完成`); } catch(err) { toast(`${label}失败：${err.message}`,true); } finally { busy.delete(key); await loadState(); } }},label); }
 
 const UNUSABLE_OPEN_KEY = 'agy-rotate.unusable-open';
+function unusableOpen() { try { return localStorage.getItem(UNUSABLE_OPEN_KEY) === '1'; } catch (_) { return false; } }
+function applyUnusableOpen() { const open = unusableOpen(); $('unusable').hidden = !open || $('unusable-head').hidden; $('unusable-toggle').setAttribute('aria-expanded', String(open)); }
+function toggleUnusable() { try { localStorage.setItem(UNUSABLE_OPEN_KEY, unusableOpen() ? '0' : '1'); } catch (_) {} applyUnusableOpen(); }
 
-function unusableOpen() {
-  try {
-    return localStorage.getItem(UNUSABLE_OPEN_KEY) === '1';
-  } catch {
-    return false; // 存储不可用时按默认折叠
-  }
+function renderEvents() {
+  if (!state) return;
+  const query = ($('event-search')?.value || '').trim().toLowerCase(); const events = state.events.filter((event) => !query || `${event.detail} ${event.email || ''} ${event.group || ''}`.toLowerCase().includes(query));
+  const nodes = events.map(eventRow); $('events').replaceChildren(...nodes); $('overview-events').replaceChildren(...state.events.slice(0,5).map(eventRow)); $('events-empty').hidden = events.length > 0; $('event-count').textContent = `${events.length} 条记录`;
 }
+function eventRow(event) { const kind = EVENTS[event.kind] || event.kind || '事件'; return el('li',{class:'event-item'},el('time',{class:'event-time',datetime:event.time,title:event.time || ''},ago(event.time)),el('span',{class:`badge event-${event.kind || 'other'}`},kind),el('span',{class:'event-detail'},event.detail || '—'),el('span',{class:'muted small event-meta'},[event.group ? groupName(event.group) : '',event.email || ''].filter(Boolean).join(' · '))); }
+function renderMachines() {
+  const list = $('machines'); if (!list) return; list.replaceChildren(...machines.map((machine) => el('tr',null,el('td',{class:'primary-cell'},el('strong',null,machine.name || machine.id),el('span',{class:'muted mono small'},machine.id)),el('td',null,el('span',{class:`badge ${machine.enabled ? 'ok' : 'neutral'}`},machine.enabled ? '已启用' : '已禁用')),el('td',{class:'numeric muted'},ago(machine.last_seen_at || machine.lastSeenAt)),el('td',{class:'mono small'},machine.client_version || machine.clientVersion || '—'),el('td',{class:'mono small'},machine.last_ip || machine.lastIP || '—'),el('td',null,el('div',{class:'row-actions'},el('button',{class:'button tiny ghost',type:'button',onclick:()=>toggleMachine(machine)},machine.enabled ? '禁用' : '启用'),el('button',{class:'button tiny danger',type:'button',onclick:()=>deleteMachine(machine)},'删除')))))); $('machines-empty').hidden = machines.length > 0; }
+async function toggleMachine(machine) { try { await api('POST',`/api/admin/machines/${encodeURIComponent(machine.id)}/enabled`,{enabled:!machine.enabled}); toast('机器状态已更新'); await loadMachines(); } catch(err) { toast(`更新机器失败：${err.message}`,true); } }
+async function deleteMachine(machine) { if(!window.confirm(`删除机器 ${machine.name || machine.id}？`)) return; try { await api('DELETE',`/api/admin/machines/${encodeURIComponent(machine.id)}`); toast('机器已删除'); await loadMachines(); } catch(err) { toast(`删除机器失败：${err.message}`,true); } }
+function renderSettings() { if (!state) return; const input = $('threshold'); if (document.activeElement !== input) input.value = String(Math.round((state.threshold || 0)*100)); }
 
-function applyUnusableOpen() {
-  const open = unusableOpen();
-  $('unusable').hidden = !open || $('unusable-head').hidden;
-  $('unusable-toggle').setAttribute('aria-expanded', String(open));
-}
+function showNotice(message) { const box = $('alert'); box.textContent = message; box.hidden = !message; }
+function toast(message,error=false) { const box = $('toast'); box.textContent = message; box.className = `toast ${error ? 'bad' : 'good'}`; box.hidden = false; $('live').textContent = message; clearTimeout(toast.timer); toast.timer = setTimeout(()=>{box.hidden=true;},error?8000:3500); }
+function openView(view) { const valid = ['overview','accounts','machines','events','settings'].includes(view) ? view : 'overview'; document.querySelectorAll('[data-view-panel]').forEach((panel)=>{ const active=panel.dataset.viewPanel===valid; panel.hidden=!active; panel.classList.toggle('active',active); }); document.querySelectorAll('[data-view]').forEach((button)=>button.classList.toggle('active',button.dataset.view===valid)); $('view-title').textContent = ({overview:'总览',accounts:'账号池',machines:'接入机器',events:'事件日志',settings:'设置与文档'})[valid]; history.replaceState(null,'',`#${valid}`); if(valid==='machines') loadMachines(); }
 
-function toggleUnusable() {
-  try {
-    localStorage.setItem(UNUSABLE_OPEN_KEY, unusableOpen() ? '0' : '1');
-  } catch {
-    // 存储不可用时本次不改变
-  }
-  applyUnusableOpen();
-}
+async function refreshAll(event) { const button = event.currentTarget; button.disabled=true; try { await api('POST','/api/refresh-all'); toast('已开始刷新全部额度'); } catch(err) { toast(`刷新失败：${err.message}`,true); } finally { button.disabled=false; loadState(); } }
+async function saveThreshold(event) { event.preventDefault(); const value=Number($('threshold').value); if(!Number.isFinite(value)||value<0||value>90){toast('换号阈值必须在 0 到 90 之间',true);return;} try { await api('POST','/api/settings',{threshold:value/100}); toast('换号阈值已保存'); await loadState(); } catch(err) { toast(`保存失败：${err.message}`,true); } }
+function stopLoginPoll(){clearInterval(loginTimer);loginTimer=0;}
+function showAddResult(kind,message){const box=$('add-result');box.className=`token-callout ${kind}`;box.textContent=message;box.hidden=false;}
+async function startLogin(event){event.preventDefault();stopLoginPoll();const button=$('add-submit');button.disabled=true;try{const result=await api('POST','/api/login',{hint:$('add-hint').value.trim(),note:$('add-note').value.trim()});const url=safeURL(result.url);if(!url)throw new Error('服务返回的授权链接无效');window.open(url,'_blank','noopener');showAddResult('info','已打开 Google 授权页面，完成授权后返回此窗口。');loginTimer=setInterval(async()=>{try{const status=await api('GET',`/api/login/${encodeURIComponent(result.state)}`);if(!status.done)return;stopLoginPoll();if(status.error)showAddResult('error',`添加失败：${status.error}`);else{showAddResult('success',`已添加 ${accountLabel(status.account || {})}`);await loadState();}}catch(err){stopLoginPoll();showAddResult('error',`查询授权结果失败：${err.message}`);}},LOGIN_POLL_MS);}catch(err){showAddResult('error',`生成授权链接失败：${err.message}`);}finally{button.disabled=false;}}
+async function createBootstrap(){const button=$('btn-bootstrap');button.disabled=true;try{const result=await api('POST','/api/admin/bootstrap');const box=$('bootstrap-result');box.hidden=false;box.replaceChildren(el('strong',null,'一次性安装 Token'),el('code',{class:'token'},result.token),el('button',{class:'button tiny ghost',type:'button',onclick:async()=>{await navigator.clipboard?.writeText(result.token);toast('Token 已复制');}},'复制'));toast('安装 Token 已生成，请立即保存');}catch(err){toast(`创建 Token 失败：${err.message}`,true);}finally{button.disabled=false;}}
 
-function accountRow(a, now) {
-  const cls = [!a.enabled && 'disabled', (a.currentFor || []).length > 0 && 'current'].filter(Boolean).join(' ');
-  return el('tr', { class: cls || null },
-    cell('账号', accountCell(a)),
-    cell('状态', statusCell(a)),
-    GROUPS.map((g) => cell(g.name, quotaCell(a, g.id, now), 'quota-cell')),
-    cell('24 小时请求', requestsCell(a), 'num'),
-    cell('上次检查', el('span', { title: fullTime(parseTime(a.checkedAt)) }, ago(parseTime(a.checkedAt), now)), 'num'),
-    cell('操作', actionsCell(a), 'actions-cell'),
-  );
-}
+function setTheme(theme){document.documentElement.dataset.theme=theme;localStorage.setItem('agy-rotate.theme',theme);$('btn-theme').textContent=theme==='dark'?'☼':'◐';}
+function initTheme(){const saved=localStorage.getItem('agy-rotate.theme');setTheme(saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));}
+async function logout(){try{await api('POST','/api/auth/logout');location.href='/login';}catch(err){toast(`退出失败：${err.message}`,true);}}
 
-const cell = (label, content, cls) => el('td', { 'data-label': label, class: cls || null }, content);
-
-function accountCell(a) {
-  const tier = a.paidTier || a.tierName;
-  return el('div', { class: 'acct' },
-    el('div', { class: 'acct-name', title: a.email }, a.note || a.email),
-    a.note ? el('div', { class: 'muted small mono' }, a.email) : null,
-    el('div', { class: 'tags' },
-      (a.currentFor || []).map((g) => el('span', { class: 'tag current-tag' }, `${GROUPS.find((x) => x.id === g)?.short || g} 当前`)),
-      tier ? el('span', { class: 'tag' }, tier) : null,
-    ),
-  );
-}
-
-function statusCell(a) {
-  const st = statusOf(a.status);
-  const link = a.status === 'validation_required' ? safeURL(a.validationUrl) : '';
-  return el('div', { class: 'status' },
-    el('div', { class: 'badges' },
-      el('span', { class: `badge ${st.tone}` }, st.text),
-      a.enabled ? null : el('span', { class: 'badge neutral' }, '已禁用'),
-    ),
-    link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', class: 'verify-link' }, '去验证 ↗') : null,
-    a.statusDetail ? el('div', { class: 'detail muted small', title: a.statusDetail }, a.statusDetail) : null,
-  );
-}
-
-function quotaCell(a, gid, now) {
-  const cooldowns = (a.cooldowns || []).filter((c) => c.group === gid && parseTime(c.until) > now);
-  const cool = cooldowns.map((c) => {
-    const until = parseTime(c.until);
-    return el('div', { class: 'cooldown', title: c.reason || '' },
-      `冷却中 · 至 ${clock(until, now)}（还剩 ${span(until - now)}）`);
-  });
-  if (!a.quota) return el('div', null, el('span', { class: 'muted small' }, '暂无额度数据'), cool);
-  const gq = (a.quota.groups || []).find((x) => x.group === gid);
-  if (!gq) return el('div', null, el('span', { class: 'muted small' }, '无此分组'), cool);
-  const buckets = [...(gq.buckets || [])].sort((x, y) => windowOrder(x.window) - windowOrder(y.window));
-  return el('div', { class: 'quota' }, buckets.map((b) => quotaBar(b, now)), cool);
-}
-
-const windowOrder = (w) => (w === '5h' ? 0 : w === 'weekly' ? 1 : 2);
-
-function quotaBar(b, now) {
-  const r = Math.min(1, Math.max(0, windowRemaining(b, now)));
-  const lv = level(r);
-  const reset = parseTime(b.resetTime);
-  let resetText = '';
-  if (!Number.isNaN(reset)) resetText = reset <= now ? '已重置，待刷新' : `${span(reset - now)}后重置`;
-  const name = WINDOWS[b.window] || b.window || b.bucketId;
-  const fill = el('div', { class: 'fill' });
-  fill.style.width = `${(r * 100).toFixed(1)}%`;
-  return el('div', {
-    class: `q lv-${lv}`,
-    title: `${name}窗口剩余 ${(r * 100).toFixed(1)}%（${LEVEL_TEXT[lv]}）${Number.isNaN(reset) ? '' : `，${fullTime(reset)} 重置`}`,
-  },
-    el('span', { class: 'q-win' }, name),
-    el('div', { class: 'bar', role: 'meter', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(r * 100), 'aria-label': `${name}窗口剩余` }, fill),
-    el('span', { class: 'q-pct' }, pct(r)),
-    el('span', { class: 'q-level' }, lv === 'ok' ? '' : LEVEL_TEXT[lv]),
-    el('span', { class: 'q-reset muted' }, resetText),
-  );
-}
-
-function requestsCell(a) {
-  const rc = a.requests24h || { total: 0, errors: 0 };
-  return el('span', null, String(rc.total), rc.errors > 0 ? el('span', { class: 'bad-text' }, ` · 错误 ${rc.errors}`) : null);
-}
-
-function actionsCell(a) {
-  const isCurrentAll = GROUPS.every((g) => (a.currentFor || []).includes(g.id));
-  const path = `/api/accounts/${encodeURIComponent(a.email)}`;
-  return el('div', { class: 'row-actions' },
-    actionButton(a, '设为当前', 'POST', `${path}/current`, undefined, { disabled: !isUsable(a) || isCurrentAll }),
-    actionButton(a, '刷新额度', 'POST', `${path}/refresh`),
-    actionButton(a, '重新检查', 'POST', `${path}/recheck`),
-    actionButton(a, a.enabled ? '禁用' : '启用', 'POST', `${path}/enabled`, { enabled: !a.enabled }),
-    actionButton(a, '删除', 'DELETE', path, undefined, {
-      danger: true,
-      confirm: `确定删除账号 ${a.email}？\n删除后令牌一并清除，需要重新授权才能加回来。`,
-    }),
-  );
-}
-
-function actionButton(a, label, method, path, body, opts = {}) {
-  const key = `${a.email}|${label}`;
-  return el('button', {
-    type: 'button',
-    class: opts.danger ? 'small danger' : 'small',
-    disabled: opts.disabled || busy.has(key),
-    onclick: async (ev) => {
-      if (opts.confirm && !window.confirm(opts.confirm)) return;
-      ev.currentTarget.disabled = true;
-      busy.add(key);
-      try {
-        await api(method, path, body);
-        toast(`${label}：${a.email} 完成`);
-      } catch (err) {
-        toast(`${label}失败：${err.message}`, true);
-      } finally {
-        busy.delete(key);
-        await loadState();
-      }
-    },
-  }, label);
-}
-
-function renderEvents(now) {
-  const list = $('events');
-  if (state.events.length === 0) {
-    list.replaceChildren(el('li', { class: 'muted' }, '暂无事件'));
-    return;
-  }
-  list.replaceChildren(...state.events.map((e) => {
-    const t = parseTime(e.time);
-    const kind = EVENT_KINDS[e.kind] ? e.kind : 'other';
-    const meta = [e.group ? groupName(e.group) : '', e.email || ''].filter(Boolean).join(' · ');
-    return el('li', { class: 'event' },
-      el('time', { datetime: e.time, title: fullTime(t) }, ago(t, now)),
-      el('span', { class: `kind k-${kind}` }, EVENT_KINDS[e.kind] || e.kind),
-      el('span', { class: 'ev-detail' }, e.detail),
-      meta ? el('span', { class: 'muted small ev-meta' }, meta) : null,
-    );
-  }));
-}
-
-let toastTimer = 0;
-function toast(msg, isError) {
-  const t = $('toast');
-  t.textContent = msg;
-  t.className = isError ? 'toast bad' : 'toast';
-  t.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, isError ? 8000 : 4000);
-}
-
-// ---------- 顶部操作 ----------
-
-async function refreshAll(ev) {
-  const btn = ev.currentTarget;
-  btn.disabled = true;
-  try {
-    await api('POST', '/api/refresh-all');
-    toast('已开始在后台刷新全部账号的额度');
-  } catch (err) {
-    toast(`全部刷新失败：${err.message}`, true);
-  } finally {
-    btn.disabled = false;
-    loadState();
-  }
-}
-
-async function saveThreshold(ev) {
-  ev.preventDefault();
-  const input = $('threshold');
-  const v = Number(input.value);
-  if (!Number.isFinite(v) || v < 0 || v > 90) {
-    toast('换号阈值必须在 0 到 90 之间', true);
-    return;
-  }
-  try {
-    await api('POST', '/api/settings', { threshold: v / 100 });
-    toast(`换号阈值已设为 ${v}%`);
-    input.blur();
-  } catch (err) {
-    toast(`保存阈值失败：${err.message}`, true);
-  }
-  loadState();
-}
-
-// ---------- 添加账号 ----------
-
-function showAddResult(tone, ...parts) {
-  const box = $('add-result');
-  box.className = `add-result ${tone}`;
-  box.replaceChildren(...parts);
-  box.hidden = false;
-}
-
-function stopLoginPoll() {
-  clearInterval(loginTimer);
-  loginTimer = 0;
-}
-
-async function startLogin(ev) {
-  ev.preventDefault();
-  stopLoginPoll();
-  const submit = $('add-submit');
-  submit.disabled = true;
-  try {
-    const r = await api('POST', '/api/login', { hint: $('add-hint').value.trim(), note: $('add-note').value.trim() });
-    const url = safeURL(r.url);
-    if (!url) throw new Error('服务返回的授权链接无效');
-    window.open(url, '_blank', 'noopener');
-    showAddResult('wait',
-      el('div', null, '已在新标签页打开 Google 授权页面，完成授权后这里会显示结果。'),
-      el('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, '没有自动打开？点这里打开授权页面 ↗'));
-    loginTimer = setInterval(() => pollLogin(r.state), LOGIN_POLL_MS);
-  } catch (err) {
-    showAddResult('bad', `生成授权链接失败：${err.message}`);
-  } finally {
-    submit.disabled = false;
-  }
-}
-
-async function pollLogin(st) {
-  let r;
-  try {
-    r = await api('GET', `/api/login/${encodeURIComponent(st)}`);
-  } catch (err) {
-    stopLoginPoll();
-    showAddResult('bad', `查询授权结果失败：${err.message}`);
-    return;
-  }
-  if (!r.done || !loginTimer) return;
-  stopLoginPoll();
-  if (r.error) {
-    showAddResult('bad', `添加失败：${r.error}`);
-    return;
-  }
-  const acc = r.account || {};
-  showAddResult('ok', `已添加 ${accountLabel(acc)}，状态：${statusOf(acc.status).text}`);
-  loadState();
-}
-
-function openAddDialog() {
-  stopLoginPoll();
-  $('add-form').reset();
-  $('add-result').hidden = true;
-  $('add-dialog').showModal();
-}
-
-// ---------- 启动 ----------
-
-document.addEventListener('DOMContentLoaded', () => {
-  $('btn-refresh-all').addEventListener('click', refreshAll);
-  $('btn-add').addEventListener('click', openAddDialog);
-  $('unusable-toggle').addEventListener('click', toggleUnusable);
-  $('threshold-form').addEventListener('submit', saveThreshold);
-  $('add-form').addEventListener('submit', startLogin);
-  $('add-close').addEventListener('click', () => $('add-dialog').close());
-  $('add-dialog').addEventListener('close', stopLoginPoll);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) loadState();
-  });
-  setInterval(() => {
-    if (!document.hidden) loadState();
-  }, POLL_MS);
-  loadState();
+document.addEventListener('DOMContentLoaded',async()=>{
+  initTheme(); document.querySelectorAll('[data-view]').forEach((button)=>button.addEventListener('click',()=>openView(button.dataset.view))); document.querySelectorAll('[data-view-link]').forEach((link)=>link.addEventListener('click',()=>openView(link.dataset.viewLink)));
+  $('btn-theme').addEventListener('click',()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark')); $('btn-logout').addEventListener('click',logout); $('btn-refresh-all').addEventListener('click',refreshAll); $('btn-add').addEventListener('click',()=>{$('add-form').reset();$('add-result').hidden=true;$('add-dialog').showModal();}); $('add-close').addEventListener('click',()=>$('add-dialog').close()); $('add-cancel').addEventListener('click',()=>$('add-dialog').close()); $('add-dialog').addEventListener('close',stopLoginPoll); $('add-form').addEventListener('submit',startLogin); $('threshold-form').addEventListener('submit',saveThreshold); $('account-search').addEventListener('input',renderAccounts); $('account-filter').addEventListener('change',renderAccounts); $('event-search').addEventListener('input',renderEvents); $('unusable-toggle').addEventListener('click', toggleUnusable); $('btn-bootstrap').addEventListener('click',createBootstrap);
+  const initial=location.hash.slice(1); openView(initial || 'overview'); if(await ensureAuth()){await Promise.all([loadState(),loadMachines()]);}
+  setInterval(()=>{if(!document.hidden){loadState();if(location.hash==='#machines')loadMachines();}},POLL_MS); document.addEventListener('visibilitychange',()=>{if(!document.hidden)loadState();});
 });

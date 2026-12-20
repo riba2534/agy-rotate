@@ -11,6 +11,9 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +45,28 @@ func TestPathWithout(t *testing.T) {
 	got := pathWithout("/a:/home/u/.local/bin:/b:/home/u/.local/bin/", "/home/u/.local/bin")
 	if got != "/a:/b" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestEnvFileRoundTripEscapesComposeDollars(t *testing.T) {
+	path := t.TempDir() + "/.env"
+	want := map[string]string{
+		"AGY_ROTATE_ADMIN_PASSWORD_HASH": "pbkdf2-sha256$120000$abc$def",
+		"AGY_ROTATE_CLIENT_SECRET":       "secret$with$$dollars",
+	}
+	if err := writeEnvFile(path, want); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) == "" || !strings.Contains(string(raw), "pbkdf2-sha256$$120000$$abc$$def") {
+		t.Fatalf("Compose 转义未写入：%s", raw)
+	}
+	got := readEnvFile(path)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("读回环境变量 = %#v，想要 %#v", got, want)
 	}
 }
 
