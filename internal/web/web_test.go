@@ -618,3 +618,23 @@ func TestUnusableSectionMarkup(t *testing.T) {
 		t.Error("窄屏卡片布局没有处理折叠区标题行")
 	}
 }
+
+// TestExpiredQuotaBarUsesBucketRemaining 检查分组摘要与进度条共用 bucketRemaining，
+// 避免已过重置时间的 0% 窗口在摘要显示 100%、在进度条里仍显示 0%。
+func TestExpiredQuotaBarUsesBucketRemaining(t *testing.T) {
+	js, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(js)
+	for _, want := range []string{
+		"function bucketRemaining(bucket, timestamp = now())",
+		"if (!Number.isNaN(reset) && reset <= timestamp) return 1;",
+		"bucketRemaining(bucket, timestamp)",
+		"const value = bucketRemaining(bucket, timestamp);",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("app.js 缺少过期窗口进度条处理 %q", want)
+		}
+	}
+}

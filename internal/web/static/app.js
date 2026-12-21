@@ -100,17 +100,23 @@ function renderCurrent() {
     list.append(el('div',{class:'current-row'},el('span',{class:'current-label'},group.name),el('div',{class:'current-account'},el('strong',null,account ? account.note || account.email : email || '未选定'),account?.note ? el('span',{class:'muted mono small'},account.email) : null),account ? el('span',{class:'current-quota'},`剩余 ${groupRemaining(account,group.id) === null ? '未知' : pct(groupRemaining(account,group.id))}`) : null));
   }
 }
+function bucketRemaining(bucket, timestamp = now()) {
+  const reset = parseTime(bucket.resetTime);
+  if (!Number.isNaN(reset) && reset <= timestamp) return 1;
+  return Math.min(1, Math.max(0, Number(bucket.remaining) || 0));
+}
 function groupRemaining(account, group, timestamp = now()) {
   const quota = account.quota?.groups?.find((item) => item.group === group); if (!quota) return null; let remaining = 1;
-  for (const bucket of quota.buckets || []) { const reset = parseTime(bucket.resetTime); if (Number.isNaN(reset) || reset > timestamp) remaining = Math.min(remaining, Number(bucket.remaining) || 0); }
+  for (const bucket of quota.buckets || []) remaining = Math.min(remaining, bucketRemaining(bucket, timestamp));
   return Math.max(0, remaining);
 }
 function quotaLevel(value) { if (value <= 0) return 'empty'; if (value < Math.max(0.3,state?.threshold || 0)) return 'low'; return 'ok'; }
 function quotaCell(account, group) {
   const quota = account.quota?.groups?.find((item) => item.group === group);
   if (!quota) return el('span',{class:'muted small'},'暂无数据');
+  const timestamp = now();
   const buckets = [...(quota.buckets || [])].sort((a,b) => (a.window === '5h' ? -1 : 1) - (b.window === '5h' ? -1 : 1));
-  return el('div',{class:'quota-stack'},buckets.map((bucket) => { const value = Math.min(1,Math.max(0,Number(bucket.remaining) || 0)); const level = quotaLevel(value); const reset = parseTime(bucket.resetTime); const resetText = !Number.isNaN(reset) && reset > now() ? `${span(reset-now())}后重置` : ''; return el('div',{class:`quota-line ${level}`,title:`${WINDOWS[bucket.window] || bucket.window} 剩余 ${pct(value)}`},el('span',{class:'quota-name'},WINDOWS[bucket.window] || bucket.window || bucket.bucketId),el('span',{class:'quota-track'},el('span',{class:'quota-fill',style:`width:${(value*100).toFixed(1)}%` })),el('span',{class:'quota-pct'},pct(value)),el('span',{class:'quota-reset muted'},resetText)); }));
+  return el('div',{class:'quota-stack'},buckets.map((bucket) => { const value = bucketRemaining(bucket, timestamp); const level = quotaLevel(value); const reset = parseTime(bucket.resetTime); const resetText = !Number.isNaN(reset) && reset > timestamp ? `${span(reset-timestamp)}后重置` : ''; return el('div',{class:`quota-line ${level}`,title:`${WINDOWS[bucket.window] || bucket.window} 剩余 ${pct(value)}`},el('span',{class:'quota-name'},WINDOWS[bucket.window] || bucket.window || bucket.bucketId),el('span',{class:'quota-track'},el('span',{class:'quota-fill',style:`width:${(value*100).toFixed(1)}%` })),el('span',{class:'quota-pct'},pct(value)),el('span',{class:'quota-reset muted'},resetText)); }));
 }
 function renderAccounts() {
   if (!state) return;
