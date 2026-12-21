@@ -143,3 +143,43 @@ func TestAgentCONNECTForward(t *testing.T) {
 		t.Fatalf("response %d %q", resp.StatusCode, b)
 	}
 }
+
+func TestAgentForwardAbortsTruncatedStream(t *testing.T) {
+	central := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("gateway ResponseWriter does not support hijack")
+			return
+		}
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack gateway conn: %v", err)
+			return
+		}
+		// 写出不完整的 chunked 流并直接断开，模拟网关/上游在流式响应中途断连。
+		_, _ = brw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\npart1\r\n")
+		_ = brw.Flush()
+		_ = conn.Close()
+	}))
+	defer central.Close()
+
+	a, err := NewAgent(AgentConfig{Server: central.URL, Token: "agy_machine_t", Session: "agy-session", CADir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentSrv := httptest.NewServer(a)
+	defer agentSrv.Close()
+
+	resp, err := agentSrv.Client().Post(agentSrv.URL+"/v1internal:streamGenerateContent", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err == nil {
+		t.Fatalf("expected truncated stream read error, got nil (body=%q)", body)
+	}
+	if string(body) != "part1" {
+		t.Fatalf("expected first chunk before abort, got %q", body)
+	}
+}

@@ -263,22 +263,37 @@ func (a *Agent) forward(w http.ResponseWriter, r *http.Request, host string) {
 		return
 	}
 	defer resp.Body.Close()
-	copyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	if f := http.NewResponseController(w); f != nil {
-		_ = f.Flush()
+	if err := streamResponse(w, resp); err != nil {
+		// 已经开始写响应，只能中止连接，避免下游把截断的流当成完整响应。
+		panic(http.ErrAbortHandler)
 	}
-	_, _ = io.CopyBuffer(flushWriter{ResponseWriter: w}, resp.Body, make([]byte, 32<<10))
 }
 
-type flushWriter struct{ http.ResponseWriter }
-
-func (w flushWriter) Write(p []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(p)
-	if f := http.NewResponseController(w.ResponseWriter); f != nil {
-		_ = f.Flush()
+func streamResponse(w http.ResponseWriter, resp *http.Response) error {
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	rc := http.NewResponseController(w)
+	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
 	}
-	return n, err
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
+				return ferr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func copyHeaders(dst, src http.Header) {
