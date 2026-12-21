@@ -285,6 +285,47 @@ func TestCheckTemporaryFailureKeepsConcurrentStatus(t *testing.T) {
 	eq(t, "说明不被检查失败覆盖", got.StatusDetail, "streamGenerateContent 返回 HTTP 403")
 }
 
+func TestStaleCheckTemporaryFailureDoesNotCountTowardError(t *testing.T) {
+	a := acct("a@x", pro(1, 1))
+	a.Status = model.StatusValidationRequired
+	e := newEnv(t, []model.Account{a})
+	ctx := context.Background()
+
+	gate := make(chan struct{})
+	e.api.set(func(f *fakeAPI) { f.quotaGate = gate })
+	done := make(chan error, 1)
+	go func() { done <- e.p.RefreshQuota(ctx, "a@x") }()
+	if !eventually(5*time.Second, func() bool { return e.api.quotaCount("a@x") == 1 }) {
+		t.Fatal("旧检查没有开始")
+	}
+
+	// 旧检查阻塞期间，显式 Recheck 成功将账号恢复为 active 并推进状态版本。
+	e.api.set(func(f *fakeAPI) { f.quotaGate = nil })
+	if err := e.p.Recheck(ctx, "a@x"); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "Recheck 恢复", e.st.account(t, "a@x").Status, model.StatusActive)
+
+	// 放行旧检查并让它以临时错误结束：过期失败不应污染连续失败计数。
+	e.api.set(func(f *fakeAPI) { f.quotaErr["a@x"] = errTemp })
+	close(gate)
+	if err := <-done; err == nil {
+		t.Fatal("旧检查应返回临时错误")
+	}
+
+	// 再发生 2 次临时失败仍应保持 active，第 3 次才变为 error。
+	for i := 1; i <= 2; i++ {
+		if err := e.p.RefreshQuota(ctx, "a@x"); err == nil {
+			t.Fatal("应返回临时错误")
+		}
+		eq(t, "两次新失败后仍为 active", e.st.account(t, "a@x").Status, model.StatusActive)
+	}
+	if err := e.p.RefreshQuota(ctx, "a@x"); err == nil {
+		t.Fatal("应返回临时错误")
+	}
+	eq(t, "第三次新失败后变为 error", e.st.account(t, "a@x").Status, model.StatusError)
+}
+
 // startBlockedRecheck 让显式 Recheck 停在额度接口上，返回放行函数（放行后等 Recheck 结束并返回它的错误）。
 func startBlockedRecheck(t *testing.T, e *env, email string) func() error {
 	t.Helper()
