@@ -639,6 +639,27 @@ func TestExpiredQuotaBarUsesBucketRemaining(t *testing.T) {
 	}
 }
 
+// TestQuotaBarWidthAllowedByCSP 检查进度条宽度经 CSSOM 设置：
+// CSP 的 style-src 'self' 会拦截 setAttribute('style', ...)，进度条会一直满格。
+func TestQuotaBarWidthAllowedByCSP(t *testing.T) {
+	js, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(js)
+	for _, want := range []string{
+		"node.style.setProperty(name, v)",
+		"class:'quota-fill',style:{width:",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("app.js 缺少 %q", want)
+		}
+	}
+	if strings.Contains(src, "style:`") || strings.Contains(src, "style:'") {
+		t.Error("app.js 不能用字符串设置 style，会被 CSP 拦截")
+	}
+}
+
 func TestIndexAuthEnabledFlag(t *testing.T) {
 	local := newEnv(t, nil)
 	page := local.do("GET", "/", "", false).Body.String()

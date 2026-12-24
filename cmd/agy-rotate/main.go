@@ -266,7 +266,7 @@ func cmdServe(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("初始化远程网关: %w", err)
 		}
-		gatewayAdmin = gateway.AdminHandler(gateway.AdminConfig{Registry: st, Settings: st})
+		gatewayAdmin = gateway.AdminHandler(gateway.AdminConfig{Registry: st, Settings: st, Sessions: sessions})
 	}
 
 	proxySrv := &http.Server{
