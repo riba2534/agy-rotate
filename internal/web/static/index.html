@@ -9,7 +9,7 @@
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body data-auth-enabled="{{.AuthEnabled}}">
 <div class="app-shell">
   <aside class="sidebar" aria-label="主导航">
     <a class="brand" href="#overview" data-view-link="overview" aria-label="agy-rotate 控制台首页">
@@ -32,7 +32,7 @@
         <span id="conn" class="connection" role="status"><span class="status-dot"></span><span id="conn-text">连接中</span></span>
         <span id="updated" class="muted mono small"></span>
         <button type="button" id="btn-theme" class="icon-button" aria-label="切换主题" title="切换主题">◐</button>
-        <button type="button" id="btn-logout" class="button ghost">退出登录</button>
+        <button type="button" id="btn-logout" class="button ghost"{{if not .AuthEnabled}} hidden{{end}}>退出登录</button>
       </div>
     </header>
 
