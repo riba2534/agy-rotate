@@ -21,6 +21,7 @@ function el(tag, props, ...children) {
     if (value === undefined || value === null || value === false) continue;
     if (key === 'text') node.textContent = value;
     else if (key === 'class') node.className = value;
+    else if (key === 'style') for (const [name, v] of Object.entries(value)) node.style.setProperty(name, v); // CSP 会拦截 style 属性字符串
     else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
     else node.setAttribute(key, value === true ? '' : String(value));
   }
@@ -120,7 +121,7 @@ function quotaCell(account, group) {
   if (!quota) return el('span',{class:'muted small'},'暂无数据');
   const timestamp = now();
   const buckets = [...(quota.buckets || [])].sort((a,b) => (a.window === '5h' ? -1 : 1) - (b.window === '5h' ? -1 : 1));
-  return el('div',{class:'quota-stack'},buckets.map((bucket) => { const value = bucketRemaining(bucket, timestamp); const level = quotaLevel(value); const reset = parseTime(bucket.resetTime); const resetText = !Number.isNaN(reset) && reset > timestamp ? `${span(reset-timestamp)}后重置` : ''; return el('div',{class:`quota-line ${level}`,title:`${WINDOWS[bucket.window] || bucket.window} 剩余 ${pct(value)}`},el('span',{class:'quota-name'},WINDOWS[bucket.window] || bucket.window || bucket.bucketId),el('span',{class:'quota-track'},el('span',{class:'quota-fill',style:`width:${(value*100).toFixed(1)}%` })),el('span',{class:'quota-pct'},pct(value)),el('span',{class:'quota-reset muted'},resetText)); }));
+  return el('div',{class:'quota-stack'},buckets.map((bucket) => { const value = bucketRemaining(bucket, timestamp); const level = quotaLevel(value); const reset = parseTime(bucket.resetTime); const resetText = !Number.isNaN(reset) && reset > timestamp ? `${span(reset-timestamp)}后重置` : ''; return el('div',{class:`quota-line ${level}`,title:`${WINDOWS[bucket.window] || bucket.window} 剩余 ${pct(value)}`},el('span',{class:'quota-name'},WINDOWS[bucket.window] || bucket.window || bucket.bucketId),el('span',{class:'quota-track'},el('span',{class:'quota-fill',style:{width:`${(value*100).toFixed(1)}%`}})),el('span',{class:'quota-pct'},pct(value)),el('span',{class:'quota-reset muted'},resetText)); }));
 }
 function renderAccounts() {
   if (!state) return;

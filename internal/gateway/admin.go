@@ -22,10 +22,16 @@ type AdminRegistry interface {
 	ReleaseGatewaySession(context.Context, string, string, model.Group, time.Time) error
 }
 
+// SessionReleaser 释放内存里的会话租约，*lease.Scheduler 已实现。
+type SessionReleaser interface {
+	Release(machineID, sessionID string, group model.Group)
+}
+
 // AdminConfig 由 web.Config.GatewayAdmin 注入。它不负责认证，外层 web 负责认证和 CSRF。
 type AdminConfig struct {
 	Registry AdminRegistry
 	Settings SettingsStore
+	Sessions SessionReleaser
 }
 
 func AdminHandler(cfg AdminConfig) http.Handler {
@@ -82,6 +88,10 @@ func AdminHandler(cfg AdminConfig) http.Handler {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil || body.MachineID == "" || body.SessionID == "" || body.Group == "" {
 			writeAdminError(w, http.StatusBadRequest, "machine_id, session_id and group are required")
 			return
+		}
+		// 调度只看内存里的租约，只改数据库的话下次请求仍会用原账号。
+		if cfg.Sessions != nil {
+			cfg.Sessions.Release(body.MachineID, body.SessionID, body.Group)
 		}
 		err := cfg.Registry.ReleaseGatewaySession(r.Context(), body.MachineID, body.SessionID, body.Group, time.Now().UTC())
 		writeAdminJSON(w, map[string]bool{"ok": err == nil}, err)

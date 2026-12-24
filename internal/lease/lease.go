@@ -108,6 +108,11 @@ func (s *Scheduler) Pick(ctx context.Context, group model.Group, exclude []strin
 	s.mu.Lock()
 	s.expireLocked(now)
 	e, has := s.entries[k]
+	if has {
+		// 先续期再取令牌：取令牌较慢时，别的会话触发的过期清理不能把它删掉。
+		e.lastSeenAt = now
+		s.entries[k] = e
+	}
 	s.mu.Unlock()
 	if has {
 		if _, skip := excluded[e.email]; !skip && s.accounts != nil {

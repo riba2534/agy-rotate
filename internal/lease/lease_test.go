@@ -192,3 +192,47 @@ func TestSchedulerConcurrentInitialPickPreservesCount(t *testing.T) {
 		t.Fatalf("并发首次 Pick 应累计 2 次请求，got=%d", got.requests)
 	}
 }
+
+// slowAccounts 在 LeaseFor 期间执行 during，模拟取令牌较慢时别的会话发来请求。
+type slowAccounts struct {
+	fakeAccounts
+	during func()
+}
+
+func (f *slowAccounts) LeaseFor(ctx context.Context, email string) (model.Lease, error) {
+	if during := f.during; during != nil {
+		f.during = nil
+		during()
+	}
+	return f.fakeAccounts.LeaseFor(ctx, email)
+}
+
+func TestSchedulerKeepsLeaseWhileFetchingToken(t *testing.T) {
+	base := &fakeRot{}
+	accounts := &slowAccounts{}
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	s, err := New(Config{Base: base, Accounts: accounts, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithIdentity(context.Background(), Identity{MachineID: "m", SessionID: "s"})
+	other := WithIdentity(context.Background(), Identity{MachineID: "m", SessionID: "other"})
+	pick := func(ctx context.Context) {
+		t.Helper()
+		if _, err := s.Pick(ctx, model.GroupGemini, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pick(ctx)
+	now = now.Add(29 * time.Minute)
+	accounts.during = func() {
+		now = now.Add(2 * time.Minute)
+		pick(other) // 触发过期清理
+	}
+	pick(ctx)
+	pick(ctx)
+	// 只有两个会话的首次请求走基础池，原会话的租约一直保留。
+	if base.picks != 2 || accounts.calls != 2 {
+		t.Fatalf("租约在取令牌期间丢失：base.picks=%d accounts.calls=%d", base.picks, accounts.calls)
+	}
+}
