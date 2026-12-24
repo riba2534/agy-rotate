@@ -68,6 +68,27 @@ func New(cfg Config) http.Handler {
 	return &proxy{cfg: cfg, log: cfg.Log}
 }
 
+type targetHostKey struct{}
+
+// WithTargetHost 在请求 context 中覆盖 endpoint 模式的默认上游主机。
+// 调用方应传入已校验的裸主机名（不含协议、路径或端口）；
+// host 会去空白并转小写，为空时原样返回 ctx，继续使用 certs.DailyHost。
+func WithTargetHost(ctx context.Context, host string) context.Context {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, targetHostKey{}, host)
+}
+
+func targetHost(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	host, _ := ctx.Value(targetHostKey{}).(string)
+	return host
+}
+
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodConnect:
@@ -80,7 +101,11 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"ok":true}`)
 	default:
-		p.forward(w, r, certs.DailyHost, "endpoint")
+		host := certs.DailyHost
+		if target := targetHost(r.Context()); target != "" {
+			host = target
+		}
+		p.forward(w, r, host, "endpoint")
 	}
 }
 
