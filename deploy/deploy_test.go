@@ -179,3 +179,104 @@ func TestShimProtectsLogout(t *testing.T) {
 		}
 	})
 }
+
+func TestShimRemoteCleansTempFiles(t *testing.T) {
+	run := func(t *testing.T, agentBody string, wantOK bool) {
+		t.Helper()
+		dir := t.TempDir()
+		tmpDir := filepath.Join(dir, "tmp")
+		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fakeAgy := filepath.Join(dir, "real-agy")
+		if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\necho \"ok:$*\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeAgent := filepath.Join(dir, "fake-agent")
+		if err := os.WriteFile(fakeAgent, []byte(agentBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		script, err := Shim(ShimParams{
+			RealAgy:         fakeAgy,
+			ProxyAddr:       "127.0.0.1:18121",
+			TerminalMode:    "direct",
+			RemoteMode:      true,
+			ClientConfigDir: filepath.Join(dir, "cfg"),
+			AgentBinary:     fakeAgent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		shim := filepath.Join(dir, "agy")
+		if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(shim, "-p", "hi")
+		// 带尾随斜杠，覆盖 macOS TMPDIR 常见格式
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + tmpDir + "/"}
+		out, err := cmd.CombinedOutput()
+		if wantOK && err != nil {
+			t.Fatalf("shim 执行失败: %v\n%s", err, out)
+		}
+		if !wantOK && err == nil {
+			t.Fatalf("预期 shim 失败，却返回成功:\n%s", out)
+		}
+		entries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("TMPDIR 残留临时文件: %v", names)
+		}
+	}
+
+	t.Run("正常退出不残留临时文件", func(t *testing.T) {
+		run(t, "#!/bin/sh\necho AGY_ROTATE_AGENT_LISTEN=127.0.0.1:19999\nsleep 10\n", true)
+	})
+	t.Run("agent 启动失败也不残留临时文件", func(t *testing.T) {
+		run(t, "#!/bin/sh\necho boom >&2\nexit 1\n", false)
+	})
+	t.Run("TMPDIR 尚不存在时先创建且退出后不残留", func(t *testing.T) {
+		dir := t.TempDir()
+		missingTmp := filepath.Join(dir, "nested", "tmp")
+		fakeAgy := filepath.Join(dir, "real-agy")
+		if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeAgent := filepath.Join(dir, "fake-agent")
+		if err := os.WriteFile(fakeAgent, []byte("#!/bin/sh\necho AGY_ROTATE_AGENT_LISTEN=127.0.0.1:19999\nsleep 10\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		script, err := Shim(ShimParams{
+			RealAgy:         fakeAgy,
+			ProxyAddr:       "127.0.0.1:18121",
+			TerminalMode:    "direct",
+			RemoteMode:      true,
+			ClientConfigDir: filepath.Join(dir, "cfg"),
+			AgentBinary:     fakeAgent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		shim := filepath.Join(dir, "agy")
+		if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(shim, "-p", "hi")
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + missingTmp}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("shim 执行失败: %v\n%s", err, out)
+		}
+		entries, err := os.ReadDir(missingTmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("missingTmp 残留文件: %d", len(entries))
+		}
+	})
+}
