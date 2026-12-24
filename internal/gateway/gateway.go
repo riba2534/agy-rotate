@@ -10,10 +10,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/textproto"
+	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -85,8 +89,12 @@ func New(cfg Config) (*Gateway, error) {
 		cfg.AllowedHosts = []string{certs.DailyHost}
 	}
 	allowed := make(map[string]bool, len(cfg.AllowedHosts))
-	for _, h := range cfg.AllowedHosts {
-		allowed[strings.ToLower(strings.TrimSpace(h))] = true
+	for _, raw := range cfg.AllowedHosts {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if !isValidTargetHost(h) {
+			return nil, fmt.Errorf("gateway: 无效的目标主机 %q（必须是裸 DNS 主机名，不能包含协议、路径或端口）", raw)
+		}
+		allowed[h] = true
 	}
 	sessions := cfg.Sessions
 	if sessions == nil {
@@ -97,8 +105,13 @@ func New(cfg Config) (*Gateway, error) {
 		}
 	}
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	return &Gateway{cfg: cfg, allowed: allowed, log: cfg.Log, dial: dialer.DialContext,
-		proxy: proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Log: cfg.Log})}, nil
+	return &Gateway{
+		cfg:     cfg,
+		allowed: allowed,
+		log:     cfg.Log,
+		dial:    dialer.DialContext,
+		proxy:   proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Log: cfg.Log}),
+	}, nil
 }
 
 // Handler 返回 /gateway/v1/* 路由。
@@ -207,12 +220,12 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Agy-Target-Host")))
-	if !g.allowed[host] {
+	if host == "" || !g.allowed[host] {
 		writeError(w, http.StatusForbidden, "target host is not allowed")
 		return
 	}
-	path := r.Header.Get("X-Agy-Target-Path")
-	if !validPath(path) {
+	targetURL, ok := parseTargetPath(r.Header.Get("X-Agy-Target-Path"))
+	if !ok {
 		writeError(w, http.StatusBadRequest, "target path must be relative")
 		return
 	}
@@ -225,22 +238,27 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "machine is unavailable")
 		return
 	}
-	// 网关和看板共用一个 http.Server，它的 WriteTimeout 按整个响应计时，会切断长时间的流式回答。
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		writeError(w, http.StatusInternalServerError, "could not clear write deadline")
+	// 鉴权与目标校验全部通过后再清除连接读写超时，避免外层 Web 服务的 ReadTimeout/WriteTimeout
+	// 截断长耗时 SSE 响应（例如深度思考）或慢链路大请求体。
+	if err := clearStreamDeadlines(http.NewResponseController(w)); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not clear stream deadlines")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, g.cfg.MaxBody)
-	// proxy.Handler 要求本机 Host，并从相对路径转发到 Cloud Code。所有原始请求头保留，
-	// Authorization 会由 proxy.forward 删除并替换为账号池 token。
-	rr := r.Clone(lease.WithIdentity(r.Context(), lease.Identity{MachineID: m.ID, SessionID: session}))
-	rr.URL.Path, rr.URL.RawPath, rr.URL.RawQuery = splitPath(path)
-	rr.RequestURI = path
-	rr.Host = "127.0.0.1:18121"
-	rr.Header = r.Header.Clone()
-	for _, k := range []string{"Authorization", "X-Agy-Target-Host", "X-Agy-Target-Path", "X-Agy-Session", "X-Agy-Client-Version", "X-Request-ID"} {
-		rr.Header.Del(k)
+	// proxy.Handler 要求本机 Host，并按 context 里的目标主机与相对路径转发到 Cloud Code。
+	// 转发前只保留清洗后的请求头，Authorization 由 proxy.forward 替换为账号池令牌。
+	ctx := lease.WithIdentity(r.Context(), lease.Identity{MachineID: m.ID, SessionID: session})
+	ctx = proxy.WithTargetHost(ctx, host)
+	rr := r.Clone(ctx)
+	rr.URL = &url.URL{
+		Path:       targetURL.Path,
+		RawPath:    targetURL.RawPath,
+		RawQuery:   targetURL.RawQuery,
+		ForceQuery: targetURL.ForceQuery,
 	}
+	rr.RequestURI = targetURL.RequestURI()
+	rr.Host = "127.0.0.1:18121"
+	rr.Header = sanitizeForwardHeaders(r.Header)
 	g.proxy.ServeHTTP(w, rr)
 }
 
@@ -267,39 +285,72 @@ func (g *Gateway) tunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "machine is unavailable")
 		return
 	}
-	up, err := g.dial(r.Context(), "tcp", addr)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "tunnel connection failed")
-		return
-	}
-	defer up.Close()
 	rc := http.NewResponseController(w)
 	if err := rc.EnableFullDuplex(); err != nil {
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
+		_ = rc.SetReadDeadline(time.Now())
 		writeError(w, http.StatusInternalServerError, "full duplex is unavailable")
+		_ = rc.Flush()
 		return
 	}
-	// 隧道的请求体和响应体都会持续到连接结束，读写都不能受 http.Server 的整体超时限制。
-	if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Time{})); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not clear tunnel deadlines")
+	up, err := g.dial(r.Context(), "tcp", addr)
+	if err != nil {
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
+		_ = rc.SetReadDeadline(time.Now())
+		writeError(w, http.StatusBadGateway, "tunnel connection failed")
+		_ = rc.Flush()
 		return
 	}
 	// 客户端断开后关闭上游，否则不响应半关闭的上游会让隧道一直挂着。
-	defer context.AfterFunc(r.Context(), func() { _ = up.Close() })()
+	stopCancel := context.AfterFunc(r.Context(), func() { _ = up.Close() })
+	defer func() {
+		stopCancel()
+		_ = up.Close()
+	}()
+	// 隧道建立成功后再清除读写超时，避免建连阶段失去外层超时保护，也防止长连接隧道被提前断开。
+	if err := clearStreamDeadlines(rc); err != nil {
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
+		_ = rc.SetReadDeadline(time.Now())
+		writeError(w, http.StatusInternalServerError, "could not clear tunnel deadlines")
+		_ = rc.Flush()
+		return
+	}
+	if r.ProtoMajor == 1 {
+		// HTTP/1.1 隧道收尾可能通过设置读截止打断未关闭的请求体，禁用连接复用可避免影响后续请求上下文。
+		w.Header().Set("Connection", "close")
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
-	_ = rc.Flush()
+	if err := flushResponse(rc); err != nil {
+		_ = rc.SetReadDeadline(time.Now())
+		return
+	}
 	copyDone := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(up, r.Body)
-		if half, ok := up.(interface{ CloseWrite() error }); ok {
-			_ = half.CloseWrite()
+		defer close(copyDone)
+		if _, err := io.Copy(up, r.Body); err != nil {
+			_ = up.Close()
+			return
 		}
-		close(copyDone)
+		if cw, ok := up.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
 	}()
 	_, _ = io.Copy(tunnelFlushWriter{ResponseWriter: w, controller: rc}, up)
-	// 上游已结束：让还在等客户端数据的上行立即返回，客户端才能收到断开。
-	_ = rc.SetReadDeadline(time.Now())
-	<-copyDone
+	// 上游已结束或下行写入失败：先关闭上游，再仅在尚未收尾时打断可能阻塞的上行读取。
+	_ = up.Close()
+	select {
+	case <-copyDone:
+	default:
+		_ = rc.SetReadDeadline(time.Now())
+		<-copyDone
+	}
 }
 
 type tunnelFlushWriter struct {
@@ -309,8 +360,20 @@ type tunnelFlushWriter struct {
 
 func (w tunnelFlushWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
-	_ = w.controller.Flush()
-	return n, err
+	if err != nil {
+		return n, err
+	}
+	if ferr := flushResponse(w.controller); ferr != nil {
+		return n, ferr
+	}
+	return n, nil
+}
+
+func flushResponse(rc *http.ResponseController) error {
+	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }
 
 func (g *Gateway) authenticate(r *http.Request) (model.Machine, bool) {
@@ -365,15 +428,147 @@ func remoteIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func validPath(path string) bool {
-	return path != "" && strings.HasPrefix(path, "/") && !strings.Contains(path, "\\") && !strings.Contains(path, "\x00")
+// clearStreamDeadlines 清除从 http.Server 继承的读写超时（HTTP/1.1 作用于底层连接，
+// HTTP/2 作用于当前流），仅在鉴权与前置校验成功后调用。
+// 底层 ResponseWriter 不支持设置截止时间时（如 httptest.ResponseRecorder）忽略 http.ErrNotSupported。
+func clearStreamDeadlines(rc *http.ResponseController) error {
+	var errs []error
+	if err := rc.SetReadDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		errs = append(errs, err)
+	}
+	if err := rc.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
-func splitPath(path string) (string, string, string) {
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		return path[:i], "", path[i+1:]
+// isValidTargetHost 校验配置的目标主机是否为规范的裸 DNS 主机名（已转小写），
+// 拒绝协议、路径、端口、空白、控制字符、IP 字面量及非法标签。
+func isValidTargetHost(host string) bool {
+	if host == "" || len(host) > 253 || net.ParseIP(host) != nil {
+		return false
 	}
-	return path, "", ""
+	var lastLabel string
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			b := label[i]
+			if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '-' {
+				return false
+			}
+		}
+		lastLabel = label
+	}
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// parseTargetPath 严格校验并解析远程转发的相对路径：
+// 拒绝非 "/" 开头、"//" 协议相对路径、控制字符、反斜杠、fragment、
+// 原始或解码后的 "."/".."/"%2f"/"%5c" 路径穿越，以及会被 proxy 本地截获的 /healthz。
+// 同时通过 url.ParseRequestURI 保留 RawPath，避免 "%3A" 等合法转义被二次编码成 "%253A"。
+func parseTargetPath(raw string) (*url.URL, bool) {
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return nil, false
+	}
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b <= 0x20 || b == 0x7f || b == '\\' || b == '#' {
+			return nil, false
+		}
+	}
+	rawPathOnly, _, _ := strings.Cut(raw, "?")
+	lowerRawPath := strings.ToLower(rawPathOnly)
+	if strings.Contains(lowerRawPath, "%2f") || strings.Contains(lowerRawPath, "%5c") {
+		return nil, false
+	}
+	u, err := url.ParseRequestURI(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.User != nil || u.Fragment != "" {
+		return nil, false
+	}
+	if !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+		return nil, false
+	}
+	for i := 0; i < len(u.Path); i++ {
+		b := u.Path[i]
+		if b < 0x20 || b == 0x7f || b == '\\' {
+			return nil, false
+		}
+	}
+	if hasDotSegment(rawPathOnly) || hasDotSegment(u.Path) {
+		return nil, false
+	}
+	cleaned := strings.TrimSpace(path.Clean(u.Path))
+	if strings.EqualFold(cleaned, "/healthz") {
+		return nil, false
+	}
+	return u, true
+}
+
+func hasDotSegment(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+var dropForwardHeaders = map[string]bool{
+	"connection":          true,
+	"proxy-connection":    true,
+	"keep-alive":          true,
+	"proxy-authenticate":  true,
+	"proxy-authorization": true,
+	"te":                  true,
+	"trailer":             true,
+	"transfer-encoding":   true,
+	"upgrade":             true,
+	"authorization":       true,
+	"cookie":              true,
+	"forwarded":           true,
+	"x-real-ip":           true,
+	"host":                true,
+	"x-request-id":        true,
+}
+
+// sanitizeForwardHeaders 将需要透传的请求头复制到新 map，剔除逐跳头（含 Connection 指定的头）、
+// 认证头、代理伪造头和网关内部控制头。Origin 和 Sec-Fetch-* 必须留着：proxy 靠它们识别并拒绝浏览器网页的请求。
+func sanitizeForwardHeaders(src http.Header) http.Header {
+	var connDrop map[string]bool
+	for k, vals := range src {
+		if !strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, v := range vals {
+			for item := range strings.SplitSeq(v, ",") {
+				if name := strings.ToLower(textproto.TrimString(item)); name != "" {
+					if connDrop == nil {
+						connDrop = map[string]bool{}
+					}
+					connDrop[name] = true
+				}
+			}
+		}
+	}
+	dst := make(http.Header, len(src))
+	for k, vals := range src {
+		lk := strings.ToLower(k)
+		if dropForwardHeaders[lk] || connDrop[lk] ||
+			strings.HasPrefix(lk, "x-forwarded-") ||
+			strings.HasPrefix(lk, "x-agy-") {
+			continue
+		}
+		ck := textproto.CanonicalMIMEHeaderKey(k)
+		dst[ck] = append(dst[ck], vals...)
+	}
+	return dst
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

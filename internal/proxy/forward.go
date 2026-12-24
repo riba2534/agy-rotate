@@ -225,7 +225,14 @@ func (c *call) do(ctx context.Context, lease model.Lease, try int) (*http.Respon
 
 func (c *call) send(ctx context.Context, token, project string) (*http.Response, error) {
 	// scheme 和主机只来自 UpstreamURL，下游请求只贡献路径和查询。
-	target := url.URL{Scheme: c.upstream.Scheme, Host: c.upstream.Host, Path: c.r.URL.Path, RawPath: c.r.URL.RawPath, RawQuery: c.r.URL.RawQuery}
+	target := url.URL{
+		Scheme:     c.upstream.Scheme,
+		Host:       c.upstream.Host,
+		Path:       c.r.URL.Path,
+		RawPath:    c.r.URL.RawPath,
+		ForceQuery: c.r.URL.ForceQuery,
+		RawQuery:   c.r.URL.RawQuery,
+	}
 	req, err := http.NewRequestWithContext(ctx, c.r.Method, target.String(), bytes.NewReader(c.bodyFor(project)))
 	if err != nil {
 		return nil, err
