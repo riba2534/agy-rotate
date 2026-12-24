@@ -61,6 +61,7 @@ type Gateway struct {
 	proxy   http.Handler
 	allowed map[string]bool
 	log     *slog.Logger
+	dial    func(ctx context.Context, network, addr string) (net.Conn, error) // 隧道用；测试注入
 }
 
 // New 返回可挂载到 Web 服务的网关 handler。
@@ -95,7 +96,8 @@ func New(cfg Config) (*Gateway, error) {
 			return nil, err
 		}
 	}
-	return &Gateway{cfg: cfg, allowed: allowed, log: cfg.Log,
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	return &Gateway{cfg: cfg, allowed: allowed, log: cfg.Log, dial: dialer.DialContext,
 		proxy: proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Log: cfg.Log})}, nil
 }
 
@@ -223,6 +225,11 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "machine is unavailable")
 		return
 	}
+	// 网关和看板共用一个 http.Server，它的 WriteTimeout 按整个响应计时，会切断长时间的流式回答。
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		writeError(w, http.StatusInternalServerError, "could not clear write deadline")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, g.cfg.MaxBody)
 	// proxy.Handler 要求本机 Host，并从相对路径转发到 Cloud Code。所有原始请求头保留，
 	// Authorization 会由 proxy.forward 删除并替换为账号池 token。
@@ -260,8 +267,7 @@ func (g *Gateway) tunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "machine is unavailable")
 		return
 	}
-	dialer := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	up, err := dialer.DialContext(r.Context(), "tcp", addr)
+	up, err := g.dial(r.Context(), "tcp", addr)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "tunnel connection failed")
 		return
@@ -272,18 +278,27 @@ func (g *Gateway) tunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "full duplex is unavailable")
 		return
 	}
+	// 隧道的请求体和响应体都会持续到连接结束，读写都不能受 http.Server 的整体超时限制。
+	if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Time{})); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not clear tunnel deadlines")
+		return
+	}
+	// 客户端断开后关闭上游，否则不响应半关闭的上游会让隧道一直挂着。
+	defer context.AfterFunc(r.Context(), func() { _ = up.Close() })()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	_ = rc.Flush()
 	copyDone := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(up, r.Body)
-		if tcp, ok := up.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
+		if half, ok := up.(interface{ CloseWrite() error }); ok {
+			_ = half.CloseWrite()
 		}
 		close(copyDone)
 	}()
 	_, _ = io.Copy(tunnelFlushWriter{ResponseWriter: w, controller: rc}, up)
+	// 上游已结束：让还在等客户端数据的上行立即返回，客户端才能收到断开。
+	_ = rc.SetReadDeadline(time.Now())
 	<-copyDone
 }
 
