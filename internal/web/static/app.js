@@ -61,7 +61,10 @@ function setConnection(ok, message = '') {
   if (ok) $('updated').textContent = `更新于 ${clock(new Date().toISOString())}`;
 }
 
+function authEnabled() { return document.body?.dataset.authEnabled !== 'false'; }
+
 async function ensureAuth() {
+  if (!authEnabled()) return true;
   try { await api('GET','/api/auth/me'); return true; } catch (err) { if (String(err.message).includes('HTTP 401') || String(err.message).includes('登录')) { location.href='/login'; return false; } setConnection(false, err.message); return false; }
 }
 async function loadState() {
@@ -74,6 +77,7 @@ async function loadState() {
   } catch (err) { setConnection(false, err.message); showNotice(`暂时无法读取网关状态：${err.message}`); } finally { loading = false; }
 }
 async function loadMachines() {
+  if (!authEnabled()) { machines = []; sessions = []; renderMachines(); renderMetrics(); return; }
   try { machines = await api('GET','/api/admin/machines') || []; } catch (err) { machines = []; if (!String(err.message).includes('HTTP 404')) showNotice(`机器列表读取失败：${err.message}`); }
   try { sessions = await api('GET','/api/admin/sessions') || []; } catch (_) { sessions = []; }
   renderMachines(); renderMetrics();

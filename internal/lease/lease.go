@@ -133,7 +133,13 @@ func (s *Scheduler) Pick(ctx context.Context, group model.Group, exclude []strin
 		return model.Lease{}, err
 	}
 	s.mu.Lock()
-	e = entry{email: l.Email, createdAt: now, lastSeenAt: now, requests: 1}
+	if cur, exists := s.entries[k]; exists && cur.email == l.Email {
+		cur.lastSeenAt = now
+		cur.requests++
+		e = cur
+	} else {
+		e = entry{email: l.Email, createdAt: now, lastSeenAt: now, requests: 1}
+	}
 	s.entries[k] = e
 	s.mu.Unlock()
 	s.persist(id, group, e, false)
@@ -164,12 +170,16 @@ func (s *Scheduler) Report(ctx context.Context, at model.Attempt) bool {
 		}
 	} else {
 		s.mu.Lock()
-		e := s.entries[k]
-		e.lastSeenAt = now
-		e.requests++
-		s.entries[k] = e
+		e, exists := s.entries[k]
+		updated := exists && e.email == at.Email
+		if updated {
+			e.lastSeenAt = now
+			s.entries[k] = e
+		}
 		s.mu.Unlock()
-		s.persist(id, at.Group, e, false)
+		if updated {
+			s.persist(id, at.Group, e, false)
+		}
 	}
 	return switchAccount
 }
@@ -183,12 +193,18 @@ func (s *Scheduler) Release(machineID, sessionID string, group model.Group) {
 }
 
 func (s *Scheduler) touch(id Identity, group model.Group, e entry, now time.Time) {
+	k := key{machine: id.MachineID, session: id.SessionID, group: group}
 	s.mu.Lock()
-	e.lastSeenAt = now
-	e.requests++
-	s.entries[key{machine: id.MachineID, session: id.SessionID, group: group}] = e
+	cur, exists := s.entries[k]
+	if !exists || cur.email != e.email {
+		s.mu.Unlock()
+		return
+	}
+	cur.lastSeenAt = now
+	cur.requests++
+	s.entries[k] = cur
 	s.mu.Unlock()
-	s.persist(id, group, e, false)
+	s.persist(id, group, cur, false)
 }
 
 func (s *Scheduler) releaseKey(k key, now time.Time) {

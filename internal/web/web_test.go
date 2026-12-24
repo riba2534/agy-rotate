@@ -638,3 +638,59 @@ func TestExpiredQuotaBarUsesBucketRemaining(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexAuthEnabledFlag(t *testing.T) {
+	local := newEnv(t, nil)
+	page := local.do("GET", "/", "", false).Body.String()
+	if !strings.Contains(page, `<body data-auth-enabled="false">`) {
+		t.Errorf("本机模式首页缺少 data-auth-enabled=false")
+	}
+	if !strings.Contains(page, `id="btn-logout" class="button ghost" hidden`) {
+		t.Errorf("本机模式应隐藏退出登录按钮")
+	}
+
+	hash, err := auth.HashPassword("admin-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	am, err := auth.New(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authed := newEnv(t, func(c *Config) { c.AdminAuth = am })
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"password":"admin-password"}`))
+	loginReq.Host = testHost
+	loginRec := httptest.NewRecorder()
+	authed.h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("登录失败：%d %s", loginRec.Code, loginRec.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Host = testHost
+	for _, c := range loginRec.Result().Cookies() {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	authed.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("认证模式首页状态码 %d", rec.Code)
+	}
+	authedPage := rec.Body.String()
+	if !strings.Contains(authedPage, `<body data-auth-enabled="true">`) {
+		t.Errorf("认证模式首页缺少 data-auth-enabled=true")
+	}
+	if !strings.Contains(authedPage, `id="btn-logout" class="button ghost">退出登录</button>`) {
+		t.Errorf("认证模式应显示退出登录按钮")
+	}
+
+	js, _ := staticFS.ReadFile("static/app.js")
+	for _, want := range []string{
+		"document.body?.dataset.authEnabled !== 'false'",
+		"if (!authEnabled()) return true;",
+		"if (!authEnabled()) { machines = []; sessions = []; renderMachines(); renderMetrics(); return; }",
+	} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("app.js 缺少本机模式免认证检查 %q", want)
+		}
+	}
+}

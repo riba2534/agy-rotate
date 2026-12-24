@@ -228,7 +228,13 @@ func requireCSRFHeaderWithAuth(a *auth.Manager, next http.HandlerFunc) http.Hand
 }
 
 func (s *server) index(w http.ResponseWriter, r *http.Request) {
-	s.renderPage(w, http.StatusOK, "index.html", struct{ ProxyAddr string }{s.cfg.ProxyAddr})
+	s.renderPage(w, http.StatusOK, "index.html", struct {
+		ProxyAddr   string
+		AuthEnabled bool
+	}{
+		ProxyAddr:   s.cfg.ProxyAddr,
+		AuthEnabled: s.cfg.AdminAuth != nil,
+	})
 }
 
 // serveStatic 只提供嵌入的 JS 和 CSS；HTML 是模板，经 index 渲染后才能访问。

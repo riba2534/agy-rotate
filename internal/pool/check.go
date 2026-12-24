@@ -121,10 +121,10 @@ func (p *Pool) checkFailed(email string, err error, ver int64) error {
 	}
 	var toError bool
 	p.update(email, func(a *model.Account) {
-		p.failures[email]++
 		if p.statusVer[email] != ver {
 			return
 		}
+		p.failures[email]++
 		a.StatusDetail = "上次检查失败：" + err.Error()
 		if p.failures[email] >= maxCheckFailures && a.Status == model.StatusActive {
 			p.statusVer[email]++
