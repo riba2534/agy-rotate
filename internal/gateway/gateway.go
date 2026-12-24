@@ -532,7 +532,6 @@ var dropForwardHeaders = map[string]bool{
 	"upgrade":             true,
 	"authorization":       true,
 	"cookie":              true,
-	"origin":              true,
 	"forwarded":           true,
 	"x-real-ip":           true,
 	"host":                true,
@@ -540,7 +539,7 @@ var dropForwardHeaders = map[string]bool{
 }
 
 // sanitizeForwardHeaders 将需要透传的请求头复制到新 map，剔除逐跳头（含 Connection 指定的头）、
-// 认证头、浏览器来源头、代理伪造头和网关内部控制头。
+// 认证头、代理伪造头和网关内部控制头。Origin 和 Sec-Fetch-* 必须留着：proxy 靠它们识别并拒绝浏览器网页的请求。
 func sanitizeForwardHeaders(src http.Header) http.Header {
 	var connDrop map[string]bool
 	for k, vals := range src {
@@ -562,7 +561,6 @@ func sanitizeForwardHeaders(src http.Header) http.Header {
 	for k, vals := range src {
 		lk := strings.ToLower(k)
 		if dropForwardHeaders[lk] || connDrop[lk] ||
-			strings.HasPrefix(lk, "sec-fetch-") ||
 			strings.HasPrefix(lk, "x-forwarded-") ||
 			strings.HasPrefix(lk, "x-agy-") {
 			continue

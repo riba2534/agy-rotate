@@ -1060,6 +1060,33 @@ func TestForwardPathValidationAndRawPathPreservation(t *testing.T) {
 	}
 }
 
+// 清洗请求头不能把浏览器特征删掉，否则网页请求会绕过 proxy 的拦截，消耗账号池额度。
+func TestForwardRejectsBrowserRequests(t *testing.T) {
+	h := newGatewayHarness(t, []string{certs.DailyHost}, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})
+	for k, v := range map[string]string{
+		"Origin":         "https://evil.example",
+		"Sec-Fetch-Site": "cross-site",
+		"sec-fetch-mode": "no-cors",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/gateway/v1/forward", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+h.token)
+		req.Header.Set("X-Agy-Session", "s-browser")
+		req.Header.Set("X-Agy-Target-Host", certs.DailyHost)
+		req.Header.Set("X-Agy-Target-Path", "/v1internal:generateContent")
+		req.Header[k] = []string{v}
+		rr := httptest.NewRecorder()
+		h.gw.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Errorf("%s: status=%d body=%s, want 403", k, rr.Code, rr.Body.String())
+		}
+	}
+	if n := len(h.captured()); n != 0 {
+		t.Fatalf("浏览器请求不应转发到上游，收到 %d 次", n)
+	}
+}
+
 func TestForwardHeaderSanitization(t *testing.T) {
 	h := newGatewayHarness(t, []string{certs.DailyHost}, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok")
@@ -1074,9 +1101,6 @@ func TestForwardHeaderSanitization(t *testing.T) {
 	req.Header.Set("X-Agy-Extra", "internal")
 	req.Header.Set("X-Request-ID", "req-99")
 	req.Header.Set("Cookie", "session=secret")
-	req.Header.Set("Origin", "https://evil.example")
-	req.Header.Set("Sec-Fetch-Mode", "cors")
-	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	req.Header.Set("X-Forwarded-For", "1.2.3.4")
 	req.Header.Set("X-Forwarded-Host", "spoof.example")
 	req.Header.Set("Forwarded", "for=1.2.3.4")
@@ -1085,7 +1109,6 @@ func TestForwardHeaderSanitization(t *testing.T) {
 	req.Header.Set("Connection", "keep-alive, X-Secret-Hop")
 	req.Header.Set("Keep-Alive", "timeout=5")
 	req.Header.Set("X-Secret-Hop", "must-strip")
-	req.Header["sec-fetch-dest"] = []string{"empty"}
 	req.Header["x-agy-lower"] = []string{"internal-lower"}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "agy-test/1.0")
@@ -1109,7 +1132,7 @@ func TestForwardHeaderSanitization(t *testing.T) {
 		t.Fatalf("Authorization=%q, want Bearer token", auth)
 	}
 	stripped := []string{
-		"Cookie", "Origin", "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-Dest",
+		"Cookie",
 		"X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "X-Real-IP",
 		"Proxy-Authorization", "Connection", "Keep-Alive", "X-Secret-Hop",
 		"X-Agy-Session", "X-Agy-Target-Host", "X-Agy-Target-Path",
