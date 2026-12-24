@@ -19,9 +19,12 @@ if [ "$REMOTE_MODE" = "1" ] && [ -z "$AGY_ROTATE_BYPASS" ]; then
   if [ -z "$SESSION" ]; then
     SESSION="agy-$(date +%s)-$$-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
   fi
-  TMP="${TMPDIR:-/tmp}/agy-rotate-agent-$$"
-  OUT="$TMP.out"
-  mkdir -p "$TMP" 2>/dev/null || exit 1
+  _tmpdir="${TMPDIR:-/tmp}"
+  _tmpdir="${_tmpdir%/}"
+  [ -n "$_tmpdir" ] || _tmpdir="/"
+  mkdir -p "$_tmpdir" 2>/dev/null || exit 1
+  TMP=$(mktemp -d "$_tmpdir/agy-rotate-agent.XXXXXX") || exit 1
+  OUT="$TMP/agent.out"
   cleanup_remote() {
     if [ -n "${AGENT_PID:-}" ]; then kill "$AGENT_PID" 2>/dev/null || true; wait "$AGENT_PID" 2>/dev/null || true; fi
     rm -rf "$TMP"
