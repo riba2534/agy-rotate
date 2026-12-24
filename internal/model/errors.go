@@ -193,3 +193,12 @@ type notPaidError struct{}
 
 func (notPaidError) Error() string        { return "账号池只接受付费 Pro" }
 func (notPaidError) Is(target error) bool { return target == ErrInvalid }
+
+// ErrBootstrapDisabled 表示中心网关未开启一次性机器注册（注册令牌为空或已被消费）。
+var ErrBootstrapDisabled = errors.New("远程注册未开启")
+
+// ErrBootstrapInvalid 表示提交的一次性机器注册令牌不匹配。
+var ErrBootstrapInvalid = errors.New("注册令牌无效")
+
+// ErrConflict 表示唯一约束或资源冲突。
+var ErrConflict = errors.New("资源冲突")

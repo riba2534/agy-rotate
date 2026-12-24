@@ -18,6 +18,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -46,6 +47,10 @@ type SettingsStore interface {
 	SetSetting(context.Context, string, string) error
 }
 
+type bootstrapRegistrar interface {
+	RegisterMachineWithBootstrap(ctx context.Context, token string, m model.Machine) error
+}
+
 // Config 是远程网关配置。
 type Config struct {
 	Rotator        model.Rotator
@@ -61,11 +66,12 @@ type Config struct {
 }
 
 type Gateway struct {
-	cfg     Config
-	proxy   http.Handler
-	allowed map[string]bool
-	log     *slog.Logger
-	dial    func(ctx context.Context, network, addr string) (net.Conn, error) // 隧道用；测试注入
+	cfg       Config
+	proxy     http.Handler
+	allowed   map[string]bool
+	log       *slog.Logger
+	dial      func(ctx context.Context, network, addr string) (net.Conn, error) // 隧道用；测试注入
+	registrar bootstrapRegistrar                                                // 设置态注册时的原子事务实现
 }
 
 // New 返回可挂载到 Web 服务的网关 handler。
@@ -73,8 +79,19 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.Rotator == nil {
 		return nil, errors.New("gateway: 缺少账号池")
 	}
-	if cfg.Machines == nil {
+	if isNilValue(cfg.Machines) {
 		return nil, errors.New("gateway: 缺少机器注册表")
+	}
+	var registrar bootstrapRegistrar
+	if cfg.Settings != nil {
+		if isNilValue(cfg.Settings) {
+			return nil, errors.New("gateway: 设置存储不能为空")
+		}
+		reg, ok := cfg.Machines.(bootstrapRegistrar)
+		if !ok || !sameInstance(cfg.Machines, cfg.Settings) {
+			return nil, errors.New("gateway: 启用设置态注册时 Machines 和 Settings 必须指向同一个支持原子注册的存储")
+		}
+		registrar = reg
 	}
 	if cfg.MaxBody <= 0 {
 		cfg.MaxBody = defaultMaxBody
@@ -106,11 +123,12 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	return &Gateway{
-		cfg:     cfg,
-		allowed: allowed,
-		log:     cfg.Log,
-		dial:    dialer.DialContext,
-		proxy:   proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Log: cfg.Log}),
+		cfg:       cfg,
+		allowed:   allowed,
+		log:       cfg.Log,
+		dial:      dialer.DialContext,
+		registrar: registrar,
+		proxy:     proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Log: cfg.Log}),
 	}, nil
 }
 
@@ -151,7 +169,9 @@ func (g *Gateway) register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid registration body")
 		return
 	}
-	if !secureEqual(body.Token, bootstrap) {
+	// 设置态注册不以未加锁的预检值拒绝 body.Token，避免与管理员并发轮换令牌时误拒新令牌；
+	// 最终校验与一次性消费在 RegisterMachineWithBootstrap 事务内原子完成。
+	if g.registrar == nil && !secureEqual(body.Token, bootstrap) {
 		writeError(w, http.StatusUnauthorized, "invalid bootstrap token")
 		return
 	}
@@ -173,16 +193,49 @@ func (g *Gateway) register(w http.ResponseWriter, r *http.Request) {
 	hash := MachineTokenHash(token)
 	m := model.Machine{ID: machineID, Name: name, TokenHash: hash, TokenPrefix: token[:min(24, len(token))], Enabled: true,
 		CreatedAt: now, LastIP: remoteIP(r), ClientVersion: r.Header.Get("X-Agy-Client-Version")}
+	if g.registrar != nil {
+		if err := g.registrar.RegisterMachineWithBootstrap(r.Context(), body.Token, m); err != nil {
+			switch {
+			case errors.Is(err, model.ErrBootstrapDisabled):
+				writeError(w, http.StatusNotFound, "remote registration disabled")
+			case errors.Is(err, model.ErrBootstrapInvalid):
+				writeError(w, http.StatusUnauthorized, "invalid bootstrap token")
+			case errors.Is(err, model.ErrConflict):
+				writeError(w, http.StatusConflict, "machine registration failed")
+			default:
+				writeError(w, http.StatusInternalServerError, "machine registration failed")
+			}
+			return
+		}
+		writeJSON(w, http.StatusCreated, registerResponse{MachineID: machineID, MachineToken: token})
+		return
+	}
 	if err := g.cfg.Machines.CreateMachine(r.Context(), m); err != nil {
 		writeError(w, http.StatusConflict, "machine registration failed")
 		return
 	}
-	if g.cfg.Settings != nil {
-		// Settings-backed bootstrap tokens are one-time. A static environment
-		// token remains available for backwards-compatible local deployments.
-		_ = g.cfg.Settings.SetSetting(r.Context(), "gateway.bootstrap_token", "")
-	}
 	writeJSON(w, http.StatusCreated, registerResponse{MachineID: machineID, MachineToken: token})
+}
+
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
+// sameInstance 判断两个非空接口值是否指向同一个底层实例，避免对不可比较类型直接比较触发 panic。
+func sameInstance(a, b any) bool {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 func (g *Gateway) bootstrapToken(ctx context.Context) (string, error) {

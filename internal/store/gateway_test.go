@@ -1,6 +1,10 @@
 package store
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,5 +44,184 @@ func TestGatewayRecordsRoundTrip(t *testing.T) {
 	}
 	if err := s.ReleaseGatewaySession(ctx, "m1", "s1", model.GroupGemini, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func sampleMachine(id, hash string) model.Machine {
+	return model.Machine{
+		ID:          id,
+		Name:        "node-" + id,
+		TokenHash:   hash,
+		TokenPrefix: "agy_machine_" + id,
+		Enabled:     true,
+		CreatedAt:   time.Now().UTC().Truncate(time.Nanosecond),
+		LastIP:      "127.0.0.1",
+	}
+}
+
+func TestRegisterMachineWithBootstrapDisabledAndInvalid(t *testing.T) {
+	s := openTest(t)
+
+	// 未配置或空白令牌应返回 ErrBootstrapDisabled 且不写入机器。
+	for _, raw := range []string{"", "   \t\n"} {
+		if raw != "" {
+			if err := s.SetSetting(ctx, bootstrapTokenKey, raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.RegisterMachineWithBootstrap(ctx, "any", sampleMachine("m0", "h0")); !errors.Is(err, model.ErrBootstrapDisabled) {
+			t.Fatalf("raw=%q: got err=%v, want ErrBootstrapDisabled", raw, err)
+		}
+	}
+
+	// 新令牌存在时，旧令牌失败返回 ErrBootstrapInvalid 且不得破坏新令牌。
+	if err := s.SetSetting(ctx, bootstrapTokenKey, "  new-token  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterMachineWithBootstrap(ctx, "old-token", sampleMachine("m-bad", "h-bad")); !errors.Is(err, model.ErrBootstrapInvalid) {
+		t.Fatalf("old token: got err=%v, want ErrBootstrapInvalid", err)
+	}
+	if got, err := s.GetSetting(ctx, bootstrapTokenKey); err != nil || got != "  new-token  " {
+		t.Fatalf("旧令牌失败后设置被改动: %q err=%v", got, err)
+	}
+	if list, err := s.ListMachines(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("失败尝试不应写入机器: %+v err=%v", list, err)
+	}
+
+	// 正确令牌消费成功，并清空设置；再次使用同一令牌返回 ErrBootstrapDisabled。
+	m := sampleMachine("m1", "h1")
+	if err := s.RegisterMachineWithBootstrap(ctx, "new-token", m); err != nil {
+		t.Fatalf("合法令牌注册失败: %v", err)
+	}
+	if got, err := s.GetSetting(ctx, bootstrapTokenKey); err != nil || got != "" {
+		t.Fatalf("消费后令牌应为空: %q err=%v", got, err)
+	}
+	if got, err := s.GetMachine(ctx, "m1"); err != nil || got.TokenHash != "h1" {
+		t.Fatalf("注册后的机器读取异常: %+v err=%v", got, err)
+	}
+	if err := s.RegisterMachineWithBootstrap(ctx, "new-token", sampleMachine("m2", "h2")); !errors.Is(err, model.ErrBootstrapDisabled) {
+		t.Fatalf("二次消费: got err=%v, want ErrBootstrapDisabled", err)
+	}
+}
+
+func TestRegisterMachineWithBootstrapRollsBackOnConflict(t *testing.T) {
+	s := openTest(t)
+	if err := s.CreateMachine(ctx, sampleMachine("m1", "hash1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSetting(ctx, bootstrapTokenKey, "boot-rollback"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		m    model.Machine
+	}{
+		{name: "duplicate id", m: sampleMachine("m1", "hash2")},
+		{name: "duplicate token_hash", m: sampleMachine("m2", "hash1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := s.RegisterMachineWithBootstrap(ctx, "boot-rollback", tc.m)
+			if !errors.Is(err, model.ErrConflict) {
+				t.Fatalf("冲突写入应返回 model.ErrConflict，得到 %v", err)
+			}
+			if got, gerr := s.GetSetting(ctx, bootstrapTokenKey); gerr != nil || got != "boot-rollback" {
+				t.Fatalf("事务回滚后令牌应保持原值: %q err=%v", got, gerr)
+			}
+			if list, lerr := s.ListMachines(ctx); lerr != nil || len(list) != 1 {
+				t.Fatalf("冲突回滚后机器数应仍为 1: %+v err=%v", list, lerr)
+			}
+		})
+	}
+
+	// NOT NULL 约束失败（如零值 CreatedAt）不能被误判为 ErrConflict，同样必须回滚令牌。
+	t.Run("not null violation returns non-conflict error and rolls back", func(t *testing.T) {
+		bad := sampleMachine("m-null", "hash-null")
+		bad.CreatedAt = time.Time{}
+		err := s.RegisterMachineWithBootstrap(ctx, "boot-rollback", bad)
+		if err == nil {
+			t.Fatal("零值 CreatedAt 应触发 NOT NULL 错误")
+		}
+		if errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrBootstrapDisabled) || errors.Is(err, model.ErrBootstrapInvalid) {
+			t.Fatalf("NOT NULL 错误不应匹配业务 sentinel: %v", err)
+		}
+		if got, gerr := s.GetSetting(ctx, bootstrapTokenKey); gerr != nil || got != "boot-rollback" {
+			t.Fatalf("NOT NULL 回滚后令牌应保持原值: %q err=%v", got, gerr)
+		}
+		if list, lerr := s.ListMachines(ctx); lerr != nil || len(list) != 1 {
+			t.Fatalf("NOT NULL 回滚后机器数应仍为 1: %+v err=%v", list, lerr)
+		}
+	})
+
+	// 回滚后同一令牌仍可正常完成注册。
+	if err := s.RegisterMachineWithBootstrap(ctx, "boot-rollback", sampleMachine("m2", "hash2")); err != nil {
+		t.Fatalf("回滚后重试注册失败: %v", err)
+	}
+	if got, err := s.GetSetting(ctx, bootstrapTokenKey); err != nil || got != "" {
+		t.Fatalf("成功注册后令牌应清空: %q err=%v", got, err)
+	}
+	if list, err := s.ListMachines(ctx); err != nil || len(list) != 2 {
+		t.Fatalf("最终机器数应为 2: %+v err=%v", list, err)
+	}
+}
+
+func TestRegisterMachineWithBootstrapConcurrentOnce(t *testing.T) {
+	s := openTest(t)
+	if err := s.SetSetting(ctx, bootstrapTokenKey, "boot-race"); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 10
+	start := make(chan struct{})
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			<-start
+			errs <- s.RegisterMachineWithBootstrap(ctx, "boot-race", sampleMachine(fmt.Sprintf("m-%d", i), fmt.Sprintf("hash-%d", i)))
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	var okCount, disabledCount int
+	for err := range errs {
+		switch {
+		case err == nil:
+			okCount++
+		case errors.Is(err, model.ErrBootstrapDisabled):
+			disabledCount++
+		default:
+			t.Errorf("意外错误: %v", err)
+		}
+	}
+	if okCount != 1 || disabledCount != n-1 {
+		t.Fatalf("ok=%d disabled=%d, want 1 and %d", okCount, disabledCount, n-1)
+	}
+	if got, err := s.GetSetting(ctx, bootstrapTokenKey); err != nil || got != "" {
+		t.Fatalf("并发消费后令牌应为空: %q err=%v", got, err)
+	}
+	if list, err := s.ListMachines(ctx); err != nil || len(list) != 1 {
+		t.Fatalf("并发消费后机器数应为 1: %+v err=%v", list, err)
+	}
+}
+
+func TestRegisterMachineWithBootstrapCanceledContext(t *testing.T) {
+	s := openTest(t)
+	if err := s.SetSetting(ctx, bootstrapTokenKey, "boot-cancel"); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	if err := s.RegisterMachineWithBootstrap(canceled, "boot-cancel", sampleMachine("m-cancel", "h-cancel")); err == nil {
+		t.Fatal("已取消的 context 应返回错误")
+	}
+	if got, err := s.GetSetting(ctx, bootstrapTokenKey); err != nil || got != "boot-cancel" {
+		t.Fatalf("取消后令牌应保持原值: %q err=%v", got, err)
+	}
+	if list, err := s.ListMachines(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("取消后不应写入机器: %+v err=%v", list, err)
 	}
 }

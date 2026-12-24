@@ -2,16 +2,21 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/riba2534/agy-rotate/internal/model"
+	"github.com/riba2534/agy-rotate/internal/store"
 )
 
 type fakeRotator struct{}
@@ -280,5 +285,368 @@ func TestTunnelClosesUpstreamWhenClientLeaves(t *testing.T) {
 	case <-closed:
 	case <-time.After(3 * time.Second):
 		t.Fatal("客户端断开后没有关闭上游连接")
+	}
+}
+
+func openTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func postRegister(h http.Handler, body string) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/gateway/v1/register", strings.NewReader(body))
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestRegisterSettingsConcurrentOnce(t *testing.T) {
+	st := openTestStore(t)
+	const bootstrap = "agy_bootstrap_concurrent_once"
+	if err := st.SetSetting(context.Background(), "gateway.bootstrap_token", bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(Config{Rotator: fakeRotator{}, Machines: st, Settings: st, PublicEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := g.Handler()
+
+	const workers = 10
+	type result struct {
+		code int
+		body string
+	}
+	start := make(chan struct{})
+	results := make(chan result, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			rr := postRegister(h, fmt.Sprintf(`{"token":%q,"name":"node-%d"}`, bootstrap, i))
+			results <- result{code: rr.Code, body: rr.Body.String()}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var (
+		created  int
+		disabled int
+		winner   registerResponse
+	)
+	for res := range results {
+		switch res.code {
+		case http.StatusCreated:
+			created++
+			if err := json.Unmarshal([]byte(res.body), &winner); err != nil {
+				t.Fatalf("解析 201 响应失败: %v body=%s", err, res.body)
+			}
+		case http.StatusNotFound:
+			disabled++
+		default:
+			t.Fatalf("并发注册返回了意外状态码 %d: %s", res.code, res.body)
+		}
+	}
+	if created != 1 || disabled != workers-1 {
+		t.Fatalf("并发注册结果 created=%d disabled=%d, want 1 and %d", created, disabled, workers-1)
+	}
+	if winner.MachineID == "" || winner.MachineToken == "" {
+		t.Fatalf("成功响应缺少字段: %+v", winner)
+	}
+
+	machines, err := st.ListMachines(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(machines) != 1 || machines[0].ID != winner.MachineID {
+		t.Fatalf("数据库机器记录异常: %+v, winner=%+v", machines, winner)
+	}
+	if got, err := st.GetSetting(context.Background(), "gateway.bootstrap_token"); err != nil || got != "" {
+		t.Fatalf("消费后 gateway.bootstrap_token=%q err=%v, want empty", got, err)
+	}
+
+	// 获胜的机器 token 可正常通过鉴权。
+	hbReq := httptest.NewRequest(http.MethodPost, "/gateway/v1/heartbeat", nil)
+	hbReq.Header.Set("Authorization", "Bearer "+winner.MachineToken)
+	hbRR := httptest.NewRecorder()
+	h.ServeHTTP(hbRR, hbReq)
+	if hbRR.Code != http.StatusOK {
+		t.Fatalf("heartbeat status=%d body=%s", hbRR.Code, hbRR.Body)
+	}
+}
+
+func TestRegisterSettingsDisabledAndNewerTokenSurvives(t *testing.T) {
+	st := openTestStore(t)
+	g, err := New(Config{Rotator: fakeRotator{}, Machines: st, Settings: st, PublicEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := g.Handler()
+	admin := AdminHandler(AdminConfig{Registry: st, Settings: st})
+
+	// 未设置与空串均返回 404（含畸形请求体，保持既有状态码优先级）且不写入机器。
+	for _, body := range []string{`{"token":"any","name":"n0"}`, `{not-json`} {
+		if rr := postRegister(h, body); rr.Code != http.StatusNotFound {
+			t.Fatalf("未设置令牌 body=%q status=%d resp=%s, want 404", body, rr.Code, rr.Body)
+		}
+	}
+	if err := st.SetSetting(context.Background(), "gateway.bootstrap_token", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"token":"any","name":"n0"}`, `{not-json`} {
+		if rr := postRegister(h, body); rr.Code != http.StatusNotFound {
+			t.Fatalf("空令牌 body=%q status=%d resp=%s, want 404", body, rr.Code, rr.Body)
+		}
+	}
+
+	// 开启后，非法 JSON 返回 400 且保留原令牌不被消耗。
+	if err := st.SetSetting(context.Background(), "gateway.bootstrap_token", "old-bootstrap-token"); err != nil {
+		t.Fatal(err)
+	}
+	if rr := postRegister(h, `{not-json`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("非法 JSON status=%d body=%s, want 400", rr.Code, rr.Body)
+	}
+	if got, err := st.GetSetting(context.Background(), "gateway.bootstrap_token"); err != nil || got != "old-bootstrap-token" {
+		t.Fatalf("非法 JSON 后原令牌被改动: got=%q err=%v", got, err)
+	}
+
+	// 管理员轮换签发新令牌；旧令牌注册应返回 401 且保留新令牌。
+	rotRR := httptest.NewRecorder()
+	admin.ServeHTTP(rotRR, httptest.NewRequest(http.MethodPost, "/api/admin/bootstrap", nil))
+	if rotRR.Code != http.StatusOK {
+		t.Fatalf("admin bootstrap status=%d body=%s", rotRR.Code, rotRR.Body)
+	}
+	var rotated struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rotRR.Body.Bytes(), &rotated); err != nil || rotated.Token == "" {
+		t.Fatalf("解析轮换令牌失败: %v body=%s", err, rotRR.Body)
+	}
+
+	if rr := postRegister(h, `{"token":"old-bootstrap-token","name":"stale"}`); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("旧令牌 status=%d body=%s, want 401", rr.Code, rr.Body)
+	}
+	if got, err := st.GetSetting(context.Background(), "gateway.bootstrap_token"); err != nil || got != rotated.Token {
+		t.Fatalf("旧令牌尝试破坏了新令牌: got=%q want=%q err=%v", got, rotated.Token, err)
+	}
+	if list, err := st.ListMachines(context.Background()); err != nil || len(list) != 0 {
+		t.Fatalf("失败尝试后机器数应为 0: %+v err=%v", list, err)
+	}
+
+	// 新令牌仍可一次性注册成功。
+	if rr := postRegister(h, fmt.Sprintf(`{"token":%q,"name":"fresh"}`, rotated.Token)); rr.Code != http.StatusCreated {
+		t.Fatalf("新令牌注册 status=%d body=%s, want 201", rr.Code, rr.Body)
+	}
+	if got, err := st.GetSetting(context.Background(), "gateway.bootstrap_token"); err != nil || got != "" {
+		t.Fatalf("新令牌消费后应清空: %q err=%v", got, err)
+	}
+	if list, err := st.ListMachines(context.Background()); err != nil || len(list) != 1 {
+		t.Fatalf("机器数应为 1: %+v err=%v", list, err)
+	}
+}
+
+func TestRegisterSettingsDoesNotFallBackToStaticToken(t *testing.T) {
+	st := openTestStore(t)
+	g, err := New(Config{
+		Rotator:        fakeRotator{},
+		Machines:       st,
+		Settings:       st,
+		BootstrapToken: "static-env-token",
+		PublicEnabled:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := g.Handler()
+
+	// 未设置 gateway.bootstrap_token 时，即使配置了静态 BootstrapToken 也必须返回 404。
+	if rr := postRegister(h, `{"token":"static-env-token","name":"m0"}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("未设置设置态令牌时不应回退到静态令牌: status=%d body=%s", rr.Code, rr.Body)
+	}
+
+	// 一次性令牌消费后，同样不得回退到静态 BootstrapToken。
+	if err := st.SetSetting(context.Background(), "gateway.bootstrap_token", "once-token"); err != nil {
+		t.Fatal(err)
+	}
+	if rr := postRegister(h, `{"token":"once-token","name":"m1"}`); rr.Code != http.StatusCreated {
+		t.Fatalf("一次性令牌注册失败: status=%d body=%s", rr.Code, rr.Body)
+	}
+	if rr := postRegister(h, `{"token":"static-env-token","name":"m2"}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("消费后不应回退到静态令牌: status=%d body=%s", rr.Code, rr.Body)
+	}
+	if list, err := st.ListMachines(context.Background()); err != nil || len(list) != 1 {
+		t.Fatalf("机器数应为 1: %+v err=%v", list, err)
+	}
+}
+
+func TestRegisterSettingsConcurrentAdminRotationPreservesNewToken(t *testing.T) {
+	st := openTestStore(t)
+	g, err := New(Config{Rotator: fakeRotator{}, Machines: st, Settings: st, PublicEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := g.Handler()
+
+	// 无论旧令牌注册与管理员轮换谁先进入 SQLite 事务，新签发的令牌都不应被旧注册的清理动作误删。
+	for round := range 8 {
+		oldTok := fmt.Sprintf("old-tok-%d", round)
+		newTok := fmt.Sprintf("new-tok-%d", round)
+		if err := st.SetSetting(context.Background(), "gateway.bootstrap_token", oldTok); err != nil {
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		regCode := make(chan int, 1)
+		rotErr := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			rr := postRegister(h, fmt.Sprintf(`{"token":%q,"name":"old-%d"}`, oldTok, round))
+			regCode <- rr.Code
+		})
+		wg.Go(func() {
+			<-start
+			rotErr <- st.SetSetting(context.Background(), "gateway.bootstrap_token", newTok)
+		})
+		close(start)
+		wg.Wait()
+
+		if err := <-rotErr; err != nil {
+			t.Fatalf("round %d rotate err: %v", round, err)
+		}
+		code := <-regCode
+		if code != http.StatusCreated && code != http.StatusUnauthorized {
+			t.Fatalf("round %d old token status=%d, want 201 or 401", round, code)
+		}
+		if got, err := st.GetSetting(context.Background(), "gateway.bootstrap_token"); err != nil || got != newTok {
+			t.Fatalf("round %d: 新令牌被覆盖 got=%q want=%q err=%v", round, got, newTok, err)
+		}
+		if rr := postRegister(h, fmt.Sprintf(`{"token":%q,"name":"new-%d"}`, newTok, round)); rr.Code != http.StatusCreated {
+			t.Fatalf("round %d: 新令牌无法兑换 status=%d body=%s", round, rr.Code, rr.Body)
+		}
+	}
+}
+
+type stubAtomicRegistrar struct {
+	fakeMachines
+	token  string
+	regErr error
+}
+
+func (s *stubAtomicRegistrar) GetSetting(context.Context, string) (string, error) {
+	return s.token, nil
+}
+func (s *stubAtomicRegistrar) SetSetting(context.Context, string, string) error { return nil }
+func (s *stubAtomicRegistrar) RegisterMachineWithBootstrap(context.Context, string, model.Machine) error {
+	return s.regErr
+}
+
+func TestRegisterSettingsErrorMapping(t *testing.T) {
+	t.Run("底层数据库关闭时返回 500", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "closed.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		g, err := New(Config{Rotator: fakeRotator{}, Machines: st, Settings: st, PublicEnabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rr := postRegister(g.Handler(), `{"token":"any","name":"n"}`); rr.Code != http.StatusInternalServerError {
+			t.Fatalf("closed store status=%d body=%s, want 500", rr.Code, rr.Body)
+		}
+	})
+
+	t.Run("机器唯一约束冲突返回 409", func(t *testing.T) {
+		stub := &stubAtomicRegistrar{
+			fakeMachines: fakeMachines{byHash: map[string]model.Machine{}},
+			token:        "tok",
+			regErr:       model.ErrConflict,
+		}
+		g, err := New(Config{Rotator: fakeRotator{}, Machines: stub, Settings: stub, PublicEnabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rr := postRegister(g.Handler(), `{"token":"tok","name":"n"}`); rr.Code != http.StatusConflict {
+			t.Fatalf("conflict status=%d body=%s, want 409", rr.Code, rr.Body)
+		}
+	})
+
+	t.Run("原子事务内部非冲突错误返回 500", func(t *testing.T) {
+		stub := &stubAtomicRegistrar{
+			fakeMachines: fakeMachines{byHash: map[string]model.Machine{}},
+			token:        "tok",
+			regErr:       errors.New("sqlite io error"),
+		}
+		g, err := New(Config{Rotator: fakeRotator{}, Machines: stub, Settings: stub, PublicEnabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rr := postRegister(g.Handler(), `{"token":"tok","name":"n"}`); rr.Code != http.StatusInternalServerError {
+			t.Fatalf("internal error status=%d body=%s, want 500", rr.Code, rr.Body)
+		}
+	})
+}
+
+func TestRegisterStaticBootstrapCompatibility(t *testing.T) {
+	t.Run("空静态令牌直接返回 404", func(t *testing.T) {
+		g, err := New(Config{Rotator: fakeRotator{}, Machines: newSyncMachines(), PublicEnabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rr := postRegister(g.Handler(), `{bad`); rr.Code != http.StatusNotFound {
+			t.Fatalf("empty static bootstrap status=%d body=%s, want 404", rr.Code, rr.Body)
+		}
+	})
+
+	t.Run("静态令牌支持多次重复注册", func(t *testing.T) {
+		g, machines := newTestGateway(t)
+		h := g.Handler()
+		for i := range 2 {
+			rr := postRegister(h, fmt.Sprintf(`{"token":"bootstrap","name":"m-%d"}`, i))
+			if rr.Code != http.StatusCreated {
+				t.Fatalf("第 %d 次静态注册 status=%d body=%s", i+1, rr.Code, rr.Body)
+			}
+		}
+		if len(machines.created) != 2 {
+			t.Fatalf("静态令牌应允许创建 2 台机器，实际 %d", len(machines.created))
+		}
+		if rr := postRegister(h, `{"token":"wrong"}`); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("错误静态令牌 status=%d, want 401", rr.Code)
+		}
+	})
+}
+
+func TestNewValidatesAtomicSettingsStore(t *testing.T) {
+	st1 := openTestStore(t)
+	st2 := openTestStore(t)
+	var typedNilStore *store.Store
+
+	cases := []struct {
+		name     string
+		machines MachineRegistry
+		settings SettingsStore
+	}{
+		{name: "non-atomic machines fake with settings", machines: newSyncMachines(), settings: st1},
+		{name: "split store instances", machines: st1, settings: st2},
+		{name: "typed-nil machines store", machines: typedNilStore, settings: nil},
+		{name: "typed-nil machines and settings store", machines: typedNilStore, settings: typedNilStore},
+		{name: "typed-nil settings store", machines: st1, settings: typedNilStore},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := New(Config{Rotator: fakeRotator{}, Machines: tc.machines, Settings: tc.settings}); err == nil {
+				t.Fatalf("New 应拒绝 %s，但初始化成功", tc.name)
+			}
+		})
 	}
 }
