@@ -82,12 +82,22 @@ func countActive(accs []model.AccountView) int {
 }
 
 // bucketText 显示一个窗口的剩余比例；已过重置时间的窗口按 100% 显示（与选号逻辑一致）。
+// 当 Gemini 分组不含 5h/weekly 标准窗口且含 retrieveUserQuota 补查窗口（model）时，
+// 在 5h 列展示分组有效剩余比例与对应限制窗口的重置时间，避免整组显示为 "-"。
 func bucketText(q *model.Quota, g model.Group, window string, now time.Time) string {
 	gq := q.Find(g)
-	if gq == nil {
+	if gq == nil || len(gq.Buckets) == 0 {
 		return "-"
 	}
+	hasStandard := false
+	hasModel := false
 	for _, b := range gq.Buckets {
+		switch b.Window {
+		case "5h", "weekly":
+			hasStandard = true
+		case "model":
+			hasModel = true
+		}
 		if b.Window != window {
 			continue
 		}
@@ -96,5 +106,37 @@ func bucketText(q *model.Quota, g model.Group, window string, now time.Time) str
 		}
 		return fmt.Sprintf("%.0f%%", b.Remaining*100)
 	}
-	return "-"
+	if g != model.GroupGemini || !hasModel || hasStandard || window != "5h" {
+		return "-"
+	}
+	return fallbackQuotaText(q, g, gq, now)
+}
+
+func fallbackQuotaText(q *model.Quota, g model.Group, gq *model.GroupQuota, now time.Time) string {
+	rem, ok := q.Remaining(g, now)
+	if !ok {
+		return "-"
+	}
+	var reset time.Time
+	for _, b := range gq.Buckets {
+		if !b.ResetTime.IsZero() && !b.ResetTime.After(now) {
+			continue
+		}
+		r := max(b.Remaining, 0)
+		if r != rem {
+			continue
+		}
+		if b.ResetTime.IsZero() {
+			reset = time.Time{}
+			break
+		}
+		if b.ResetTime.After(reset) {
+			reset = b.ResetTime
+		}
+	}
+	pct := fmt.Sprintf("%.0f%%", rem*100)
+	if reset.IsZero() {
+		return pct + "（模型）"
+	}
+	return fmt.Sprintf("%s（模型，重置 %s）", pct, reset.Local().Format("01-02 15:04"))
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/riba2534/agy-rotate/internal/model"
@@ -65,17 +66,40 @@ func projectID(raw json.RawMessage) string {
 }
 
 // QuotaSummary 查询账号各分组的额度窗口。
+// 部分 Google AI Ultra 账号的 retrieveUserQuotaSummary 只返回 3p 分组而省略 gemini 分组，
+// 满足条件时额外调用一次 retrieveUserQuota，从 Gemini 模型桶中补齐缺失分组。
 func (c *Client) QuotaSummary(ctx context.Context, accessToken, project string) (model.Quota, error) {
 	const method = "retrieveUserQuotaSummary"
 	body, err := c.cloud(ctx, method, accessToken, map[string]string{"project": project})
 	if err != nil {
 		return model.Quota{}, err
 	}
-	q, err := ParseQuotaSummary(body, time.Now())
+	now := time.Now()
+	q, err := ParseQuotaSummary(body, now)
 	if err != nil {
 		return model.Quota{}, fmt.Errorf("%s: %w", method, err)
 	}
+	if q.NeedsGeminiFallback(project) {
+		gq, ok, err := c.geminiUserQuota(ctx, accessToken, strings.TrimSpace(project))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return model.Quota{}, ctxErr
+		}
+		if err == nil && ok {
+			q.Groups = append(q.Groups, gq)
+		}
+		// 补查失败时保留主接口返回的 3p 额度，避免整个账号检查失败。
+	}
 	return q, nil
+}
+
+// geminiUserQuota 调用 retrieveUserQuota 并汇总 Gemini 模型额度，用于 Ultra 账号兜底补齐。
+func (c *Client) geminiUserQuota(ctx context.Context, accessToken, project string) (model.GroupQuota, bool, error) {
+	const method = "retrieveUserQuota"
+	body, err := c.cloud(ctx, method, accessToken, map[string]string{"project": project})
+	if err != nil {
+		return model.GroupQuota{}, false, err
+	}
+	return ParseGeminiUserQuota(body, time.Now())
 }
 
 // ParseQuotaSummary 把 retrieveUserQuotaSummary 的响应解析成 model.Quota。

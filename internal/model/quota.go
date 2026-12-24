@@ -35,6 +35,11 @@ func (q *Quota) Find(g Group) *GroupQuota {
 	return nil
 }
 
+// NeedsGeminiFallback 表示主查询返回了 3p 但缺少 Gemini，需要补查。补查后仍满足此条件说明未取得新观测。
+func (q *Quota) NeedsGeminiFallback(project string) bool {
+	return strings.TrimSpace(project) != "" && q.Find(GroupGemini) == nil && q.Find(Group3P) != nil
+}
+
 // Remaining 返回分组内各窗口剩余比例的最小值。
 // ok 为 false 表示额度数据里没有这个分组（例如免费号没有 Claude 组）；分组存在但没有窗口时视为 1。
 // now 之前已经过了重置时间的窗口视为 1（数据过期，等待下次刷新）。

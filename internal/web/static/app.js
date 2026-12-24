@@ -5,7 +5,7 @@ const LOGIN_POLL_MS = 2000;
 const GROUPS = [{id:'gemini',name:'Gemini 组',short:'Gemini'},{id:'3p',name:'Claude/GPT 组',short:'Claude/GPT'}];
 const STATUS = {active:{text:'可用',tone:'ok'},validation_required:{text:'需验证',tone:'warn'},tos_suspended:{text:'已停用',tone:'bad'},reauth_required:{text:'需重新授权',tone:'bad'},error:{text:'检查失败',tone:'bad'}};
 const EVENTS = {switch:'换号',cooldown:'冷却',status:'状态变化',account:'账号',error:'错误'};
-const WINDOWS = {'5h':'5 小时',weekly:'周'};
+const WINDOWS = {'5h':'5 小时',weekly:'周',model:'模型'};
 const $ = (id) => document.getElementById(id);
 let state = null;
 let machines = [];

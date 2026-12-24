@@ -61,7 +61,7 @@ func (g Group) Label() string {
 // Bucket 是一个额度窗口。
 type Bucket struct {
 	BucketID  string    `json:"bucketId"`           // 例如 gemini-5h、3p-weekly
-	Window    string    `json:"window"`             // 5h 或 weekly
+	Window    string    `json:"window"`             // 5h、weekly，或由 retrieveUserQuota 兜底汇总的 model
 	Remaining float64   `json:"remaining"`          // 剩余比例 0..1
 	ResetTime time.Time `json:"resetTime,omitzero"` // 窗口重置时间；上游没给时为零值
 }
@@ -73,7 +73,7 @@ type GroupQuota struct {
 	Buckets     []Bucket `json:"buckets"`
 }
 
-// Quota 是一次 retrieveUserQuotaSummary 的结果。
+// Quota 是账号的额度快照。FetchedAt 是主查询时间，补查失败时 Gemini 窗口可能来自上次成功查询。
 type Quota struct {
 	FetchedAt time.Time    `json:"fetchedAt"`
 	Groups    []GroupQuota `json:"groups"`

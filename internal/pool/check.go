@@ -62,7 +62,8 @@ func (p *Pool) runCheck(ctx context.Context, email string, mode checkMode) error
 	}
 	a.CheckedAt = p.now() // 各条结束路径都会写穿 Store
 	ver := p.statusVer[email]
-	project := a.Project
+	previousProject := a.Project
+	project := previousProject
 	// 非 active/error 的号额度接口能通不代表已恢复，要重新看 loadCodeAssist
 	load := mode != checkQuota || project == "" || a.Status != model.StatusActive && a.Status != model.StatusError
 	// 需要重新授权的号缓存的 access token 可能还没过期，强制刷新才能确认 refresh_token 是否可用
@@ -103,6 +104,14 @@ func (p *Pool) runCheck(ctx context.Context, email string, mode checkMode) error
 	}
 	// Quota 只整体替换、不原地修改，State 和 Store 快照可以安全共享指针
 	p.setStatus(email, model.StatusActive, "", func(a *model.Account) {
+		// 补查未取得新观测时保留同一项目的上次 Gemini 分组，3p 和查询时间以本次为准。
+		if project == previousProject && project == a.Project && q.NeedsGeminiFallback(project) {
+			if prev := a.Quota.Find(model.GroupGemini); prev != nil && len(prev.Buckets) > 0 {
+				kept := *prev
+				kept.Buckets = slices.Clone(prev.Buckets)
+				q.Groups = append(q.Groups, kept)
+			}
+		}
 		a.Quota = &q
 		a.ValidationURL = ""
 	}, ver)
