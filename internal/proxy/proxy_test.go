@@ -3,10 +3,13 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -803,4 +806,325 @@ func TestClientCancelCancelsUpstream(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("客户端断开后上游请求没有被取消")
 	}
+}
+
+type errBodyReader struct {
+	data []byte
+	err  error
+	read bool
+}
+
+func (r *errBodyReader) Read(p []byte) (int, error) {
+	if !r.read && len(r.data) > 0 {
+		r.read = true
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *errBodyReader) Close() error { return nil }
+
+func TestTruncatedErrorBodyPreservesHTTPStatus(t *testing.T) {
+	t.Run("503 错误体中断与完整 503 保持同等上报和尝试次数", func(t *testing.T) {
+		runCase := func(rt http.RoundTripper) (int, string, int, []model.Attempt) {
+			t.Helper()
+			rot := &fakeRotator{accounts: []string{"a@x", "b@x"}}
+			// 仅 429/401/Status==0 换号，503 不换号（与真实 pool.Report 一致）
+			rot.reportFn = func(a model.Attempt) bool {
+				return a.Status == 0 || a.Status == http.StatusTooManyRequests || a.Status == http.StatusUnauthorized
+			}
+			h := newHarness(t, rot, nil, func(c *Config) { c.Transport = rt })
+			code, body := h.post(t, streamPath, claudeBody)
+			excludes, reports := rot.snapshot()
+			return code, body, len(excludes), reports
+		}
+
+		completeCode, _, completePicks, completeReports := runCase(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":503,"status":"UNAVAILABLE","message":"overload"}}`)),
+			}, nil
+		}))
+		truncCode, truncBody, truncPicks, truncReports := runCase(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       &errBodyReader{data: []byte(`{"error":`), err: io.ErrUnexpectedEOF},
+			}, nil
+		}))
+
+		if truncCode != completeCode || truncCode != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d, complete=%d, want 503", truncCode, completeCode)
+		}
+		if truncPicks != completePicks || truncPicks != 1 {
+			t.Fatalf("Pick calls=%d, complete=%d, want 1（不得误判网络错误并重放生成请求）", truncPicks, completePicks)
+		}
+		if len(truncReports) != len(completeReports) || len(truncReports) != 1 || truncReports[0].Status != http.StatusServiceUnavailable {
+			t.Fatalf("reports=%+v, complete=%+v", truncReports, completeReports)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(truncBody), &parsed); err != nil {
+			t.Fatalf("下游应收到合法 JSON 错误体，得到 %q: %v", truncBody, err)
+		}
+	})
+
+	t.Run("429 错误体中断保留状态码、Retry-After 并按 429 换号", func(t *testing.T) {
+		var calls int
+		rot := &fakeRotator{accounts: []string{"a@x", "b@x"}}
+		h := newHarness(t, rot, nil, func(c *Config) {
+			c.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Retry-After": {"45"}, "Content-Type": {"application/json"}},
+						Body:       &errBodyReader{data: []byte(`{"error":`), err: io.ErrUnexpectedEOF},
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Retry-After": {"60"}, "Content-Type": {"application/json"}},
+					Body:       &errBodyReader{data: []byte(`{"error":`), err: io.ErrUnexpectedEOF},
+				}, nil
+			})
+		})
+		resp, err := h.client.Post(h.srv.URL+streamPath, "application/json", strings.NewReader(claudeBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("status=%d, want 429", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Retry-After"); got != "60" {
+			t.Fatalf("Retry-After=%q, want 60", got)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			t.Fatalf("invalid json body %q: %v", b, err)
+		}
+		_, reports := rot.snapshot()
+		if len(reports) != 2 || reports[0].Status != http.StatusTooManyRequests || reports[1].Status != http.StatusTooManyRequests {
+			t.Fatalf("reports=%+v", reports)
+		}
+	})
+
+	t.Run("超过 1MiB 的 gzip 错误体被截断时不输出损坏的 gzip 流", func(t *testing.T) {
+		var zbuf bytes.Buffer
+		zw := gzip.NewWriter(&zbuf)
+		// 写入不可压缩的随机数据使压缩后也超过 1MiB
+		chunk := make([]byte, maxErrorBody+64*1024)
+		if _, err := rand.Read(chunk); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = zw.Write(chunk)
+		_ = zw.Close()
+		if zbuf.Len() <= maxErrorBody {
+			t.Fatalf("test fixture compressed too small: %d", zbuf.Len())
+		}
+		rot := &fakeRotator{accounts: []string{"a@x"}}
+		rot.reportFn = func(model.Attempt) bool { return false }
+		h := newHarness(t, rot, nil, func(c *Config) {
+			c.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Encoding": {"gzip"}, "Content-Type": {"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(zbuf.Bytes())),
+				}, nil
+			})
+		})
+		resp, err := h.client.Post(h.srv.URL+streamPath, "application/json", strings.NewReader(claudeBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d, want 503", resp.StatusCode)
+		}
+		if ce := resp.Header.Get("Content-Encoding"); ce != "" {
+			t.Fatalf("truncated gzip response must not retain Content-Encoding=%q", ce)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			t.Fatalf("expected valid synthetic JSON, got %q: %v", b, err)
+		}
+	})
+
+	t.Run("截断、空体与校验失败的 gzip 错误体 decoded 分类安全", func(t *testing.T) {
+		// 1. 中途截断的 gzip 保留已解压前缀
+		var zbuf bytes.Buffer
+		zw := gzip.NewWriter(&zbuf)
+		_, _ = io.WriteString(zw, `{"error":{"message":"quota reset in 42s"}}`)
+		_ = zw.Flush()
+		f := &failure{
+			status: http.StatusTooManyRequests,
+			header: http.Header{"Content-Encoding": {"gzip"}},
+			raw:    zbuf.Bytes(),
+		}
+		if dec := string(f.decoded()); !strings.Contains(dec, "quota reset in 42s") {
+			t.Fatalf("decoded() = %q, want decompressed prefix", dec)
+		}
+		// 2. 合法但内容为空的 gzip 体应返回空切片，而非原始 gzip 二进制
+		var emptyGzip bytes.Buffer
+		ezw := gzip.NewWriter(&emptyGzip)
+		_ = ezw.Close()
+		emptyF := &failure{
+			status: http.StatusServiceUnavailable,
+			header: http.Header{"Content-Encoding": {"gzip"}},
+			raw:    emptyGzip.Bytes(),
+		}
+		if dec := emptyF.decoded(); len(dec) != 0 {
+			t.Fatalf("valid empty gzip should decode to empty, got %x", dec)
+		}
+		// 3. gzip CRC32 校验损坏即使能解出前缀（如伪造 TOS_VIOLATION）也必须返回 nil
+		var badCRC bytes.Buffer
+		czw := gzip.NewWriter(&badCRC)
+		_, _ = io.WriteString(czw, `{"error":{"reason":"TOS_VIOLATION"}}`)
+		_ = czw.Close()
+		corrupt := bytes.Clone(badCRC.Bytes())
+		corrupt[len(corrupt)-5] ^= 0xff // 破坏 CRC32
+		crcF := &failure{
+			status: http.StatusForbidden,
+			header: http.Header{"Content-Encoding": {"gzip"}},
+			raw:    corrupt,
+		}
+		if dec := crcF.decoded(); len(dec) != 0 {
+			t.Fatalf("gzip checksum error must decode to nil, got %q", dec)
+		}
+		// 3b. 解压后超过 64KiB 且尾部 CRC32 损坏的 gzip 流也必须返回 nil（不能因 64KiB 截断跳过尾部校验）
+		var bigBadCRC bytes.Buffer
+		bzw := gzip.NewWriter(&bigBadCRC)
+		_, _ = io.WriteString(bzw, `{"error":{"reason":"TOS_VIOLATION","pad":"`+strings.Repeat("a", maxReportBody+4096)+`"}}`)
+		_ = bzw.Close()
+		bigCorrupt := bytes.Clone(bigBadCRC.Bytes())
+		bigCorrupt[len(bigCorrupt)-5] ^= 0xff
+		bigF := &failure{
+			status: http.StatusForbidden,
+			header: http.Header{"Content-Encoding": {"gzip"}},
+			raw:    bigCorrupt,
+		}
+		if dec := bigF.decoded(); len(dec) != 0 {
+			t.Fatalf(">64KiB gzip checksum error must decode to nil, got len=%d", len(dec))
+		}
+		// 3c. 解压长度恰好为 maxErrorBody+1 且截去 gzip 尾部校验块（同时触发超预算与 ErrUnexpectedEOF），必须返回 nil
+		var overBudget bytes.Buffer
+		ozw := gzip.NewWriter(&overBudget)
+		prefix := `{"error":{"reason":"TOS_VIOLATION","pad":"`
+		suffix := `"}}`
+		padLen := maxErrorBody + 1 - len(prefix) - len(suffix)
+		_, _ = io.WriteString(ozw, prefix+strings.Repeat("b", padLen)+suffix)
+		_ = ozw.Close()
+		overTrunc := overBudget.Bytes()[:overBudget.Len()-4] // 截去尾部 4 字节 ISIZE，触发最后读同时返回第 maxErrorBody+1 字节与 ErrUnexpectedEOF
+		overF := &failure{
+			status: http.StatusForbidden,
+			header: http.Header{"Content-Encoding": {"gzip"}},
+			raw:    overTrunc,
+		}
+		if dec := overF.decoded(); len(dec) != 0 {
+			t.Fatalf("exact maxErrorBody+1 truncated gzip must decode to nil, got len=%d", len(dec))
+		}
+		// 4. Transport 自动解压抛出 gzip.ErrChecksum 或 flate.CorruptInputError 也必须返回 nil
+		for _, rerr := range []error{gzip.ErrChecksum, flate.CorruptInputError(12)} {
+			autoF := &failure{
+				status:  http.StatusForbidden,
+				header:  http.Header{},
+				raw:     []byte(`{"error":{"reason":"TOS_VIOLATION"}}`),
+				readErr: rerr,
+			}
+			if dec := autoF.decoded(); len(dec) != 0 {
+				t.Fatalf("readErr=%v must decode to nil, got %q", rerr, dec)
+			}
+		}
+		// 5. 完全损坏的 gzip 头不得原样返回二进制
+		bad := &failure{
+			status: http.StatusTooManyRequests,
+			header: http.Header{"Content-Encoding": {"gzip"}},
+			raw:    []byte{0x1f, 0x8b, 0x08, 0xff},
+		}
+		if len(bad.decoded()) != 0 {
+			t.Fatalf("corrupt gzip should decode to empty, got %x", bad.decoded())
+		}
+	})
+
+	t.Run("合成错误响应保留语义头并移除实体头", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		f := &failure{
+			status: http.StatusUnauthorized,
+			header: http.Header{
+				"Www-Authenticate": {"Bearer error=\"invalid_token\""},
+				"Retry-After":      {"15"},
+				"Content-Encoding": {"gzip"},
+				"Content-Digest":   {"sha-256=:deadbeef:"},
+				"Repr-Digest":      {"sha-256=:deadbeef:"},
+				"Digest":           {"sha-256=deadbeef"},
+				"Etag":             {`"abc"`},
+			},
+			readErr: io.ErrUnexpectedEOF,
+		}
+		f.writeTo(rec)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("code=%d, want 401", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+			t.Fatalf("Content-Type=%q, want application/json", got)
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer error="invalid_token"` {
+			t.Fatalf("WWW-Authenticate=%q", got)
+		}
+		if got := rec.Header().Get("Retry-After"); got != "15" {
+			t.Fatalf("Retry-After=%q", got)
+		}
+		for _, stripped := range []string{"Content-Encoding", "ETag", "Content-Digest", "Repr-Digest", "Digest"} {
+			if got := rec.Header().Get(stripped); got != "" {
+				t.Fatalf("%s should be stripped, got %q", stripped, got)
+			}
+		}
+	})
+
+	t.Run("读取错误体期间下游取消不计入账号失败", func(t *testing.T) {
+		started, handlerDone := make(chan struct{}), make(chan struct{})
+		var startOnce sync.Once
+		rot := &fakeRotator{accounts: []string{"a@x"}}
+		p := New(Config{
+			Rotator: rot,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				pr, pw := io.Pipe()
+				go func() {
+					startOnce.Do(func() { close(started) })
+					<-r.Context().Done()
+					pw.CloseWithError(r.Context().Err())
+				}()
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       pr,
+				}, nil
+			}),
+		})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			p.ServeHTTP(w, r)
+		}))
+		defer srv.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+streamPath, strings.NewReader(claudeBody))
+		go func() {
+			<-started
+			cancel()
+		}()
+		_, _ = srv.Client().Do(req)
+		select {
+		case <-handlerDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("handler 未在取消后及时结束")
+		}
+		if _, reports := rot.snapshot(); len(reports) != 0 {
+			t.Fatalf("下游断开不应上报账号失败，reports=%+v", reports)
+		}
+	})
 }
