@@ -3,25 +3,34 @@ package auth
 
 import (
 	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	cookieName = "agy_rotate_session"
-	csrfName   = "agy_rotate_csrf"
-	hashPrefix = "pbkdf2-sha256"
-	iterations = 120000
-	saltBytes  = 16
-	keyBytes   = 32
-	sessionTTL = 12 * time.Hour
+	cookieName    = "agy_rotate_session"
+	csrfName      = "agy_rotate_csrf"
+	hashPrefix    = "pbkdf2-sha256"
+	iterations    = 120000
+	minIterations = 10000
+	maxIterations = 10000000
+	saltBytes     = 16
+	keyBytes      = 32
+	sessionTTL    = 12 * time.Hour
+	attemptLimit  = 5
+	attemptLock   = time.Minute
+	attemptWindow = 10 * time.Minute // 距上次失败（lastFail）的不活跃衰减窗口
+	pruneInterval = time.Minute
 )
 
 type session struct {
@@ -29,28 +38,84 @@ type session struct {
 	expires, lastSeen time.Time
 }
 type attempt struct {
-	count int
-	until time.Time
+	count    int
+	lastFail time.Time
+	until    time.Time
 }
 type Manager struct {
-	mu           sync.Mutex
-	passwordHash string
-	sessions     map[string]session
-	attempts     map[string]attempt
-	now          func() time.Time
-	TTL          time.Duration
-	CookieSecure bool
+	// iter、salt、hash 在 New 中一次性严格解析且之后只读，CheckPassword 无需持锁。
+	iter int
+	salt []byte
+	hash []byte
+
+	mu            sync.Mutex
+	sessions      map[string]session
+	attempts      map[string]attempt
+	nextPrune     time.Time
+	now           func() time.Time
+	checkPassword func(string) bool // 测试注入，默认调用 CheckPassword
+	TTL           time.Duration
+	CookieSecure  bool
 }
 
 func New(passwordHash string) (*Manager, error) {
-	if strings.TrimSpace(passwordHash) == "" {
-		return nil, fmt.Errorf("管理员密码哈希为空")
+	iter, salt, hash, err := parsePasswordHash(passwordHash)
+	if err != nil {
+		return nil, err
 	}
-	if !strings.HasPrefix(passwordHash, hashPrefix+"$") {
-		return nil, fmt.Errorf("不支持的管理员密码哈希格式")
-	}
-	return &Manager{passwordHash: passwordHash, sessions: map[string]session{}, attempts: map[string]attempt{}, now: time.Now, TTL: sessionTTL}, nil
+	return &Manager{
+		iter:     iter,
+		salt:     salt,
+		hash:     hash,
+		sessions: map[string]session{},
+		attempts: map[string]attempt{},
+		now:      time.Now,
+		TTL:      sessionTTL,
+	}, nil
 }
+
+func parsePasswordHash(passwordHash string) (int, []byte, []byte, error) {
+	trimmed := strings.TrimSpace(passwordHash)
+	if trimmed == "" {
+		return 0, nil, nil, fmt.Errorf("管理员密码哈希为空")
+	}
+	parts := strings.Split(trimmed, "$")
+	if parts[0] != hashPrefix {
+		return 0, nil, nil, fmt.Errorf("不支持的管理员密码哈希格式")
+	}
+	if len(parts) != 4 {
+		return 0, nil, nil, fmt.Errorf("管理员密码哈希格式无效，应为 %s$<iter>$<salt>$<hash>", hashPrefix)
+	}
+	n, err := strconv.ParseUint(parts[1], 10, 32)
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("管理员密码哈希迭代次数无效: %q", parts[1])
+	}
+	iter := int(n)
+	if iter < minIterations || iter > maxIterations {
+		return 0, nil, nil, fmt.Errorf("管理员密码哈希迭代次数超出范围 [%d, %d]: %d", minIterations, maxIterations, iter)
+	}
+	salt, err := decodeBase64Part(parts[2])
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("管理员密码哈希 salt 无效: %w", err)
+	}
+	hash, err := decodeBase64Part(parts[3])
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("管理员密码哈希摘要无效: %w", err)
+	}
+	return iter, salt, hash, nil
+}
+
+func decodeBase64Part(s string) ([]byte, error) {
+	if s == "" || strings.ContainsAny(s, "\r\n") {
+		return nil, fmt.Errorf("编码为空或包含换行")
+	}
+	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	if err != nil || len(b) == 0 {
+		return nil, fmt.Errorf("非法的 base64url 编码")
+	}
+	return b, nil
+}
+
 func HashPassword(password string) (string, error) {
 	if password == "" {
 		return "", fmt.Errorf("密码不能为空")
@@ -59,56 +124,113 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s$%d$%s$%s", hashPrefix, iterations, enc(salt), enc(pbkdf2([]byte(password), salt, iterations, keyBytes))), nil
+	dk, err := pbkdf2.Key(sha256.New, password, salt, iterations, keyBytes)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s$%d$%s$%s", hashPrefix, iterations, enc(salt), enc(dk)), nil
 }
+
 func (m *Manager) CheckPassword(password string) bool {
-	parts := strings.Split(m.passwordHash, "$")
-	if len(parts) != 4 || parts[0] != hashPrefix {
+	if m == nil || m.iter < minIterations || m.iter > maxIterations || len(m.salt) == 0 || len(m.hash) == 0 {
 		return false
 	}
-	var n int
-	if _, err := fmt.Sscanf(parts[1], "%d", &n); err != nil || n < 10000 || n > 10000000 {
+	got, err := pbkdf2.Key(sha256.New, password, m.salt, m.iter, len(m.hash))
+	if err != nil {
 		return false
 	}
-	salt, e1 := base64.RawURLEncoding.DecodeString(parts[2])
-	want, e2 := base64.RawURLEncoding.DecodeString(parts[3])
-	if e1 != nil || e2 != nil || len(want) == 0 {
-		return false
-	}
-	return subtle.ConstantTimeCompare(pbkdf2([]byte(password), salt, n, len(want)), want) == 1
+	return subtle.ConstantTimeCompare(got, m.hash) == 1
 }
-func (m *Manager) Login(w http.ResponseWriter, r *http.Request, password string) bool {
+
+func (m *Manager) verifyPassword(password string) bool {
+	if m.checkPassword != nil {
+		return m.checkPassword(password)
+	}
+	return m.CheckPassword(password)
+}
+
+func (m *Manager) Login(w http.ResponseWriter, r *http.Request, password string) (string, bool) {
 	ip := clientIP(r)
 	m.mu.Lock()
 	now := m.now()
+	if now.Before(m.attempts[ip].until) {
+		m.mu.Unlock()
+		return "", false
+	}
+	m.mu.Unlock()
+
+	ok := m.verifyPassword(password)
+
+	oldSID := ""
+	if ok {
+		if c, err := r.Cookie(cookieName); err == nil {
+			oldSID = c.Value
+		}
+	}
+
+	m.mu.Lock()
+	now = m.now()
+	m.pruneLocked(now)
 	a := m.attempts[ip]
 	if now.Before(a.until) {
 		m.mu.Unlock()
-		return false
+		return "", false
 	}
-	ok := m.CheckPassword(password)
 	if !ok {
+		if attemptExpired(a, now) {
+			a = attempt{}
+		}
 		a.count++
-		if a.count >= 5 {
-			a.until = now.Add(time.Minute)
+		a.lastFail = now
+		if a.count >= attemptLimit {
+			a.until = now.Add(attemptLock)
 			a.count = 0
 		}
 		m.attempts[ip] = a
 		m.mu.Unlock()
-		return false
+		return "", false
 	}
 	delete(m.attempts, ip)
+	if oldSID != "" {
+		delete(m.sessions, oldSID)
+	}
 	sid, csrf := randomToken(32), randomToken(32)
 	ttl := m.TTL
 	if ttl <= 0 {
 		ttl = sessionTTL
 	}
-	m.sessions[sid] = session{csrf: csrf, expires: now.Add(ttl), lastSeen: now}
+	expires := now.Add(ttl)
+	secure := m.CookieSecure
+	m.sessions[sid] = session{csrf: csrf, expires: expires, lastSeen: now}
 	m.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: sid, Path: "/", HttpOnly: true, Secure: m.CookieSecure, SameSite: http.SameSiteLaxMode, Expires: now.Add(ttl), MaxAge: int(ttl.Seconds())})
-	http.SetCookie(w, &http.Cookie{Name: csrfName, Value: csrf, Path: "/", Secure: m.CookieSecure, SameSite: http.SameSiteLaxMode, Expires: now.Add(ttl), MaxAge: int(ttl.Seconds())})
-	return true
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: sid, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, Expires: expires, MaxAge: int(ttl.Seconds())})
+	http.SetCookie(w, &http.Cookie{Name: csrfName, Value: csrf, Path: "/", Secure: secure, SameSite: http.SameSiteLaxMode, Expires: expires, MaxAge: int(ttl.Seconds())})
+	return csrf, true
 }
+
+// attemptExpired 判断单条失败记录是否已过锁定期且可清理：
+// 锁定期已结束且无未决计数，或距上次失败（lastFail）的不活跃时间已超过 attemptWindow。
+func attemptExpired(a attempt, now time.Time) bool {
+	return !now.Before(a.until) && (a.count == 0 || a.lastFail.IsZero() || now.Sub(a.lastFail) > attemptWindow)
+}
+
+func (m *Manager) pruneLocked(now time.Time) {
+	if !m.nextPrune.IsZero() && now.Before(m.nextPrune) {
+		return
+	}
+	for sid, s := range m.sessions {
+		if now.After(s.expires) {
+			delete(m.sessions, sid)
+		}
+	}
+	for ip, a := range m.attempts {
+		if attemptExpired(a, now) {
+			delete(m.attempts, ip)
+		}
+	}
+	m.nextPrune = now.Add(pruneInterval)
+}
+
 func (m *Manager) Logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(cookieName); err == nil {
 		m.mu.Lock()
@@ -161,10 +283,14 @@ func (m *Manager) session(r *http.Request) (session, bool) {
 	return s, true
 }
 func clientIP(r *http.Request) string {
-	if h, _, ok := strings.Cut(r.RemoteAddr, ":"); ok {
+	addr := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(addr); err == nil {
 		return h
 	}
-	return r.RemoteAddr
+	if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+		return addr[1 : len(addr)-1]
+	}
+	return addr
 }
 func randomToken(n int) string {
 	b := make([]byte, n)
@@ -174,23 +300,3 @@ func randomToken(n int) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 func enc(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
-func pbkdf2(password, salt []byte, iter, keyLen int) []byte {
-	out := make([]byte, 0, keyLen)
-	for block := 1; len(out) < keyLen; block++ {
-		mac := hmac.New(sha256.New, password)
-		mac.Write(salt)
-		mac.Write([]byte{byte(block >> 24), byte(block >> 16), byte(block >> 8), byte(block)})
-		u := mac.Sum(nil)
-		t := append([]byte(nil), u...)
-		for i := 1; i < iter; i++ {
-			mac = hmac.New(sha256.New, password)
-			mac.Write(u)
-			u = mac.Sum(nil)
-			for j := range t {
-				t[j] ^= u[j]
-			}
-		}
-		out = append(out, t...)
-	}
-	return out[:keyLen]
-}
