@@ -324,10 +324,13 @@ func cmdServe(ctx context.Context, args []string) error {
 	case <-ctx.Done():
 	case err = <-errc:
 	}
-	shutdownCtx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, done := context.WithTimeout(context.Background(), 8*time.Second) // 短于 docker stop 默认的 10 秒，留时间关闭账号库
 	defer done()
-	_ = webSrv.Shutdown(shutdownCtx)
-	_ = proxySrv.Shutdown(shutdownCtx)
+	for _, srv := range []*http.Server{webSrv, proxySrv} {
+		if srv.Shutdown(shutdownCtx) != nil {
+			_ = srv.Close() // 长流和隧道等不到结束，直接断开
+		}
+	}
 	// 等账号池的后台任务写完再关库（deferred st.Close）。
 	cancel()
 	select {
