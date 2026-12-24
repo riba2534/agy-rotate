@@ -283,18 +283,22 @@ func (g *Gateway) tunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not clear tunnel deadlines")
 		return
 	}
+	// 客户端断开后关闭上游，否则不响应半关闭的上游会让隧道一直挂着。
+	defer context.AfterFunc(r.Context(), func() { _ = up.Close() })()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	_ = rc.Flush()
 	copyDone := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(up, r.Body)
-		if tcp, ok := up.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
+		if half, ok := up.(interface{ CloseWrite() error }); ok {
+			_ = half.CloseWrite()
 		}
 		close(copyDone)
 	}()
 	_, _ = io.Copy(tunnelFlushWriter{ResponseWriter: w, controller: rc}, up)
+	// 上游已结束：让还在等客户端数据的上行立即返回，客户端才能收到断开。
+	_ = rc.SetReadDeadline(time.Now())
 	<-copyDone
 }
 

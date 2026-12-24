@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,10 +107,10 @@ func TestForwardRejectsInvalidTargetBeforeReadingBody(t *testing.T) {
 }
 
 const (
-	testReadTimeout  = 200 * time.Millisecond
-	testWriteTimeout = 300 * time.Millisecond
-	testChunks       = 12
-	testChunkGap     = 75 * time.Millisecond // 总时长约 900ms，超过两个超时
+	testReadTimeout  = 500 * time.Millisecond
+	testWriteTimeout = 700 * time.Millisecond
+	testChunks       = 16
+	testChunkGap     = 100 * time.Millisecond // 总时长约 1.6s，超过两个超时
 )
 
 // newTimeoutServer 用和 serve 命令相同的方式给整个服务设置读写超时，只是时间缩短。
@@ -172,37 +173,48 @@ func TestForwardStreamOutlivesServerTimeouts(t *testing.T) {
 	}
 }
 
-func TestTunnelOutlivesServerTimeouts(t *testing.T) {
+// closeSpy 在中心端关闭上游连接时关闭 closed。
+type closeSpy struct {
+	*net.TCPConn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *closeSpy) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.TCPConn.Close()
+}
+
+// openTunnel 经真实 http.Server 打开隧道，上游连接交给 upstream 处理。
+// 返回的 channel 在中心端关闭上游连接时关闭。
+func openTunnel(t *testing.T, ctx context.Context, body io.Reader, upstream func(net.Conn)) (*http.Response, <-chan struct{}) {
+	t.Helper()
 	g, machines := newTestGateway(t)
 	token := registerTestMachine(machines)
-	// 上游原样回写收到的内容，同时覆盖上行和下行。
-	up, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer up.Close()
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
-		c, err := up.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		defer c.Close()
-		_, _ = io.Copy(c, c)
+		upstream(c)
 	}()
+	closed := make(chan struct{})
 	g.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var d net.Dialer
-		return d.DialContext(ctx, network, up.Addr().String())
+		c, err := d.DialContext(ctx, network, ln.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		return &closeSpy{TCPConn: c.(*net.TCPConn), closed: closed}, nil
 	}
 	s := newTimeoutServer(t, g)
-
-	pr, pw := io.Pipe()
-	sent := make(chan int, 1)
-	go func() {
-		n := writeSlowly(pw, func() {})
-		_ = pw.Close()
-		sent <- n
-	}()
-	req, err := http.NewRequest(http.MethodPost, s.URL+"/gateway/v1/tunnel", pr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL+"/gateway/v1/tunnel", body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,10 +225,60 @@ func TestTunnelOutlivesServerTimeouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp, closed
+}
+
+func TestTunnelOutlivesServerTimeouts(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	sent := make(chan int, 1)
+	go func() {
+		n := writeSlowly(pw, func() {})
+		_ = pw.Close()
+		sent <- n
+	}()
+	// 上游原样回写收到的内容，同时覆盖上行和下行。
+	resp, _ := openTunnel(t, context.Background(), pr, func(c net.Conn) { _, _ = io.Copy(c, c) })
 	body, err := io.ReadAll(resp.Body)
 	_ = pr.Close()
 	if n := <-sent; err != nil || n != testChunks || len(body) != testChunks {
 		t.Fatalf("隧道被截断：上行 %d 下行 %d，应为 %d，err=%v", n, len(body), testChunks, err)
+	}
+}
+
+func TestTunnelEndsWhenUpstreamCloses(t *testing.T) {
+	pr, pw := io.Pipe() // 客户端不发数据，也不关闭请求体
+	defer pw.Close()
+	resp, _ := openTunnel(t, context.Background(), pr, func(c net.Conn) { _, _ = c.Write([]byte("bye")) })
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(resp.Body)
+		done <- string(b)
+	}()
+	select {
+	case got := <-done:
+		if got != "bye" {
+			t.Fatalf("收到 %q，应为 bye", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("上游关闭后客户端没有收到断开")
+	}
+}
+
+func TestTunnelClosesUpstreamWhenClientLeaves(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	// 上游收到半关闭后既不发数据也不断开。
+	_, closed := openTunnel(t, ctx, pr, func(net.Conn) { <-release })
+	cancel()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("客户端断开后没有关闭上游连接")
 	}
 }
