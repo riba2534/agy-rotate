@@ -11,53 +11,130 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
 var (
 	secretRe = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{28}`)
-	execRe   = regexp.MustCompile(`\bexec\s+"([^"]+)"`)
+	// 仅匹配命令行起始的 exec（允许前面带 Homebrew 常见的 KEY=VAL 环境变量赋值），避免误匹配行尾注释或 echo 字符串。
+	execRe = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s#]+)\s+)*exec\s+(?:"([^"]+)"|'([^']+)')(?:\s|$)`)
 )
 
 const (
 	secretLen         = len("GOCSPX-") + 28
 	scanChunk         = 1 << 20               // DiscoverSecret 每次读取的字节数
 	probeRefreshToken = "1//agy-rotate-probe" // 探测用的假 refresh_token
+	shimMarker        = "# agy-rotate shim"   // 与 deploy.ShimMarker 保持一致，避免循环依赖
+	maxWrapperDepth   = 4
 )
 
-// FindAgyBinary 找到本机 agy 的真实二进制：PATH 里的 agy 解析符号链接后，
-// 如果是脚本（Homebrew 的包装脚本），取脚本里 exec "<路径>" 指向的文件。
+// FindAgyBinary 按 PATH 顺序找到本机 agy 的真实二进制：自动跳过本工具生成的 shim、
+// 不可执行文件、坏软链以及相对/空 PATH 项；如果是 Homebrew 等包装脚本，
+// 解析脚本里静态绝对路径的 exec 目标指向的文件（目标若仍指向本工具 shim 则继续向后查找）。
 func FindAgyBinary() (string, error) {
-	p, err := exec.LookPath("agy")
-	if err != nil {
-		return "", fmt.Errorf("找不到 agy：%w", err)
+	seen := map[string]bool{}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		cand := filepath.Clean(filepath.Join(dir, "agy"))
+		if seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		target, ok, err := resolveAgyCandidate(cand, 0, map[string]bool{})
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return target, nil
+		}
+	}
+	return "", fmt.Errorf("找不到 agy：%w", exec.ErrNotFound)
+}
+
+func resolveAgyCandidate(p string, depth int, visited map[string]bool) (string, bool, error) {
+	if depth > maxWrapperDepth {
+		return "", false, fmt.Errorf("agy 包装脚本嵌套超过 %d 层：%s", maxWrapperDepth, p)
+	}
+	fi, err := os.Stat(p)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", false, nil
+	}
+	if _, err := exec.LookPath(p); err != nil {
+		return "", false, nil
 	}
 	resolved, err := filepath.EvalSymlinks(p)
 	if err != nil {
-		return "", fmt.Errorf("解析 agy 路径：%w", err)
+		return "", false, fmt.Errorf("解析 agy 路径：%w", err)
 	}
+	if visited[resolved] {
+		return "", false, fmt.Errorf("agy 包装脚本存在循环引用：%s", resolved)
+	}
+	visited[resolved] = true
 	f, err := os.Open(resolved)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	head, err := io.ReadAll(io.LimitReader(f, 64<<10))
 	f.Close()
 	if err != nil {
-		return "", fmt.Errorf("读取 %s：%w", resolved, err)
+		return "", false, fmt.Errorf("读取 %s：%w", resolved, err)
 	}
 	if !bytes.HasPrefix(head, []byte("#!")) {
-		return resolved, nil
+		return resolved, true, nil
 	}
-	m := execRe.FindSubmatch(head)
-	if m == nil {
-		return "", fmt.Errorf("%s 是脚本，但里面没有 exec \"<路径>\"", resolved)
+	if isOwnShim(head) {
+		return "", false, nil
 	}
-	target, err := filepath.EvalSymlinks(string(m[1]))
+	rawTarget, doubleQuoted, ok := findExecTarget(head)
+	if !ok {
+		return "", false, fmt.Errorf("%s 是脚本，但里面没有 exec \"<路径>\"", resolved)
+	}
+	if (doubleQuoted && strings.Contains(rawTarget, "$")) || !filepath.IsAbs(rawTarget) {
+		return "", false, fmt.Errorf("%s 里的 exec 目标 %q 不是静态绝对路径", resolved, rawTarget)
+	}
+	target, err := filepath.EvalSymlinks(rawTarget)
 	if err != nil {
-		return "", fmt.Errorf("解析 agy 包装脚本指向的路径：%w", err)
+		return "", false, fmt.Errorf("解析 agy 包装脚本指向的路径：%w", err)
 	}
-	return target, nil
+	tfi, err := os.Stat(target)
+	if err != nil || !tfi.Mode().IsRegular() {
+		return "", false, fmt.Errorf("agy 包装脚本指向的目标不是常规文件：%s", target)
+	}
+	if _, err := exec.LookPath(target); err != nil {
+		return "", false, fmt.Errorf("agy 包装脚本指向的目标不可执行：%w", err)
+	}
+	return resolveAgyCandidate(target, depth+1, visited)
+}
+
+func findExecTarget(head []byte) (target string, doubleQuoted bool, ok bool) {
+	for line := range strings.Lines(string(head)) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if m := execRe.FindStringSubmatch(trimmed); m != nil {
+			if m[1] != "" {
+				return m[1], true, true
+			}
+			return m[2], false, true
+		}
+	}
+	return "", false, false
+}
+
+// isOwnShim 按 deploy/agy-shim.sh.tmpl 固定格式检查脚本第二行是否为 shimMarker，
+// 避免误跳过仅在注释中提及该字样的一般第三方脚本。
+func isOwnShim(head []byte) bool {
+	_, rest, ok := bytes.Cut(head, []byte("\n"))
+	if !ok {
+		return false
+	}
+	secondLine, _, _ := bytes.Cut(rest, []byte("\n"))
+	return string(bytes.TrimRight(secondLine, "\r")) == shimMarker
 }
 
 // DiscoverSecret 从 agy 二进制里找出 OAuth client secret：流式扫描出全部 GOCSPX- 候选，

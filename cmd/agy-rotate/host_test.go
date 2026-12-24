@@ -18,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/riba2534/agy-rotate/deploy"
 	"github.com/riba2534/agy-rotate/internal/certs"
+	"github.com/riba2534/agy-rotate/internal/googleapi"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
@@ -42,10 +44,41 @@ func TestBucketTextTreatsPassedResetAsFull(t *testing.T) {
 	}
 }
 
-func TestPathWithout(t *testing.T) {
-	got := pathWithout("/a:/home/u/.local/bin:/b:/home/u/.local/bin/", "/home/u/.local/bin")
-	if got != "/a:/b" {
-		t.Fatalf("got %q", got)
+func TestFindAgySkipsGeneratedDeployShimAndFindsAgyInShimDir(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	// 场景 1：真实 agy 直接位于 ~/.local/bin（与 shimDir 同目录）
+	localBin := shimDir()
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realAgy := filepath.Join(localBin, "agy")
+	if err := os.WriteFile(realAgy, []byte("\x7fELF binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 场景 2：PATH 前面放一份由 deploy.Shim 生成的真实包装脚本（防止 shimMarker 漂移）
+	frontDir := filepath.Join(home, "front-shim")
+	if err := os.MkdirAll(frontDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script, err := deploy.Shim(deploy.ShimParams{RealAgy: realAgy, ProxyAddr: "127.0.0.1:18121", TerminalMode: "direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(frontDir, "agy"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantPath := frontDir + string(os.PathListSeparator) + localBin
+	t.Setenv("PATH", wantPath)
+	got, err := googleapi.FindAgyBinary()
+	if err != nil || got != realAgy {
+		t.Fatalf("FindAgyBinary() = %q, %v; want %q", got, err, realAgy)
+	}
+	if os.Getenv("PATH") != wantPath {
+		t.Fatalf("PATH mutated: got %q, want %q", os.Getenv("PATH"), wantPath)
 	}
 }
 
