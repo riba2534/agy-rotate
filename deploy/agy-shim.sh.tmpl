@@ -9,6 +9,13 @@ CLIENT_CONFIG={{shq .ClientConfigDir}}
 AGENT_BINARY={{shq .AgentBinary}}
 CLIENT_CA_BUNDLE="$CLIENT_CONFIG/ca-bundle.pem"
 
+# 防止误执行 agy logout 清除或吊销当前账号凭据。
+if [ "${1:-}" = "logout" ] && [ -z "${AGY_ROTATE_BYPASS:-}" ] && [ "${AGY_ROTATE_ALLOW_LOGOUT:-}" != "1" ]; then
+  echo "agy-rotate: 已阻止 'agy logout'，避免误操作影响账号凭据。" >&2
+  echo "agy-rotate: 如确认需要登出，请设置 AGY_ROTATE_ALLOW_LOGOUT=1 或 AGY_ROTATE_BYPASS=1 后重试。" >&2
+  exit 1
+fi
+
 # 远程模式每次为一个 agy 进程启动带 session 的本地 agent。
 if [ "$REMOTE_MODE" = "1" ] && [ -z "$AGY_ROTATE_BYPASS" ]; then
   if [ -f "$CLIENT_CA_BUNDLE" ]; then

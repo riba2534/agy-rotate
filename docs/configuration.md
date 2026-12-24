@@ -24,6 +24,7 @@
 | `AGY_ROTATE_CLIENT_DIR` | 客户端配置目录 |
 | `AGY_ROTATE_REMOTE_SERVER` | `client install` 默认中心地址 |
 | `AGY_ROTATE_BYPASS` | 当前 agy 进程绕过 shim |
+| `AGY_ROTATE_ALLOW_LOGOUT` | 设为 `1` 时允许执行 `agy logout`（默认由 shim 阻止，防止误吊销共享凭据） |
 | `AGY_ROTATE_SESSION_ID` | 为 shim 指定会话 ID |
 
 ## Compose
