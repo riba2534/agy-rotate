@@ -1,4 +1,5 @@
 #!/bin/sh
+{{- $endpoint := eq .TerminalMode "endpoint" }}
 # agy-rotate shim
 # 由 `agy-rotate shim install` 生成，卸载用 `agy-rotate shim uninstall`。
 REAL_AGY={{shq .RealAgy}}
@@ -7,7 +8,9 @@ TERMINAL_MODE={{shq .TerminalMode}}
 REMOTE_MODE={{if .RemoteMode}}'1'{{else}}'0'{{end}}
 CLIENT_CONFIG={{shq .ClientConfigDir}}
 AGENT_BINARY={{shq .AgentBinary}}
+{{- if not $endpoint }}
 CLIENT_CA_BUNDLE="$CLIENT_CONFIG/ca-bundle.pem"
+{{- end }}
 
 # 防止误执行 agy logout 清除或吊销当前账号凭据。
 if [ "${1:-}" = "logout" ] && [ -z "${AGY_ROTATE_BYPASS:-}" ] && [ "${AGY_ROTATE_ALLOW_LOGOUT:-}" != "1" ]; then
@@ -18,10 +21,12 @@ fi
 
 # 远程模式每次为一个 agy 进程启动带 session 的本地 agent。
 if [ "$REMOTE_MODE" = "1" ] && [ -z "$AGY_ROTATE_BYPASS" ]; then
+{{- if not $endpoint }}
   if [ -f "$CLIENT_CA_BUNDLE" ]; then
     SSL_CERT_FILE="$CLIENT_CA_BUNDLE"
     export SSL_CERT_FILE
   fi
+{{- end }}
   SESSION="${AGY_ROTATE_SESSION_ID:-}"
   if [ -z "$SESSION" ]; then
     SESSION="agy-$(date +%s)-$$-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
@@ -37,7 +42,7 @@ if [ "$REMOTE_MODE" = "1" ] && [ -z "$AGY_ROTATE_BYPASS" ]; then
     rm -rf "$TMP"
   }
   trap cleanup_remote EXIT INT TERM
-  AGY_ROTATE_CLIENT_DIR="$CLIENT_CONFIG" "$AGENT_BINARY" agent --session "$SESSION" --listen 127.0.0.1:0 >"$OUT" 2>&1 &
+  AGY_ROTATE_CLIENT_DIR="$CLIENT_CONFIG" "$AGENT_BINARY" agent --session "$SESSION" --listen 127.0.0.1:0{{if $endpoint}} --ca-dir "$TMP"{{end}} >"$OUT" 2>&1 &
   AGENT_PID=$!
   AGENT_ADDR=""
   i=0
@@ -60,7 +65,11 @@ done
     "$REAL_AGY" acp --cloud_code_endpoint "http://$AGENT_ADDR" "$@"
     exit $?
   fi
+{{- if $endpoint }}
+  CLOUD_CODE_URL="http://$AGENT_ADDR" "$REAL_AGY" "$@"
+{{- else }}
   HTTPS_PROXY="http://$AGENT_ADDR" https_proxy="http://$AGENT_ADDR" "$REAL_AGY" "$@"
+{{- end }}
   exit $?
 fi
 
@@ -72,8 +81,12 @@ if [ -z "$AGY_ROTATE_BYPASS" ] && curl -fsS -m 1 --noproxy '*' -o /dev/null "htt
     esac
     exec "$REAL_AGY" acp --cloud_code_endpoint "http://$PROXY" "$@"
   fi
+{{- if $endpoint }}
+  CLOUD_CODE_URL="http://$PROXY" exec "$REAL_AGY" "$@"
+{{- else }}
   if [ "$TERMINAL_MODE" = "proxy" ]; then
     HTTPS_PROXY="http://$PROXY" https_proxy="http://$PROXY" exec "$REAL_AGY" "$@"
   fi
+{{- end }}
 fi
 exec "$REAL_AGY" "$@"

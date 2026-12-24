@@ -33,11 +33,13 @@ type ComposeParams struct {
 type ShimParams struct {
 	RealAgy         string // 原版 agy 的绝对路径
 	ProxyAddr       string // 例如 127.0.0.1:18121
-	TerminalMode    string // proxy：终端模式走代理（CA 已受信任）；direct：终端模式直连
+	TerminalMode    string // direct：直连；proxy：HTTPS 代理；endpoint：设置 CLOUD_CODE_URL
 	RemoteMode      bool   // true：通过客户端 agent 连接中心网关
 	ClientConfigDir string // 远程客户端配置目录
 	AgentBinary     string // 远程 agent 使用的 agy-rotate 二进制
 }
+
+const TerminalModeEndpoint = "endpoint"
 
 // ShimMarker 出现在生成的包装脚本里，用来识别脚本是不是本工具写的。
 const ShimMarker = "# agy-rotate shim"
