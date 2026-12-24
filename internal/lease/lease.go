@@ -31,7 +31,7 @@ func identityFrom(ctx context.Context) (Identity, bool) {
 
 // AccountLeaser 是 pool.Pool 提供的指定账号租约接口。
 type AccountLeaser interface {
-	LeaseFor(context.Context, string) (model.Lease, error)
+	LeaseFor(context.Context, string, model.Group) (model.Lease, error)
 }
 
 // SessionStore 是可选的远程会话持久化接口。持久化失败不会阻断请求。
@@ -94,9 +94,16 @@ func New(cfg Config) (*Scheduler, error) {
 }
 
 func (s *Scheduler) Pick(ctx context.Context, group model.Group, exclude []string) (model.Lease, error) {
+	if err := ctx.Err(); err != nil {
+		return model.Lease{}, err
+	}
 	id, ok := identityFrom(ctx)
 	if !ok || group == "" {
-		return s.base.Pick(ctx, group, exclude)
+		l, err := s.base.Pick(ctx, group, exclude)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return model.Lease{}, ctxErr
+		}
+		return l, err
 	}
 	now := s.now()
 	k := key{machine: id.MachineID, session: id.SessionID, group: group}
@@ -116,24 +123,33 @@ func (s *Scheduler) Pick(ctx context.Context, group model.Group, exclude []strin
 	s.mu.Unlock()
 	if has {
 		if _, skip := excluded[e.email]; !skip && s.accounts != nil {
-			l, err := s.accounts.LeaseFor(ctx, e.email)
+			l, err := s.accounts.LeaseFor(ctx, e.email, group)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return model.Lease{}, ctxErr
+			}
 			if err == nil {
 				s.touch(id, group, e, now)
 				return l, nil
 			}
-			s.releaseKey(k, now)
+			s.releaseKey(k, e.email, now)
 		} else if _, skip := excluded[e.email]; !skip {
 			// 没有指定账号接口时仍尝试基础池，避免破坏自定义 Rotator。
 			l, err := s.base.Pick(ctx, group, exclude)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return model.Lease{}, ctxErr
+			}
 			if err == nil && l.Email == e.email {
 				s.touch(id, group, e, now)
 				return l, nil
 			}
-			s.releaseKey(k, now)
+			s.releaseKey(k, e.email, now)
 		}
 	}
 
 	l, err := s.base.Pick(ctx, group, exclude)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return model.Lease{}, ctxErr
+	}
 	if err != nil {
 		return model.Lease{}, err
 	}
@@ -194,7 +210,7 @@ func (s *Scheduler) Release(machineID, sessionID string, group model.Group) {
 	if machineID == "" || sessionID == "" || group == "" {
 		return
 	}
-	s.releaseKey(key{machine: machineID, session: sessionID, group: group}, s.now())
+	s.releaseKey(key{machine: machineID, session: sessionID, group: group}, "", s.now())
 }
 
 func (s *Scheduler) touch(id Identity, group model.Group, e entry, now time.Time) {
@@ -212,14 +228,16 @@ func (s *Scheduler) touch(id Identity, group model.Group, e entry, now time.Time
 	s.persist(id, group, cur, false)
 }
 
-func (s *Scheduler) releaseKey(k key, now time.Time) {
+// releaseKey 释放指定租约；email 非空时仅在当前绑定仍是该账号时才删除，避免延迟失败误删新绑定。
+func (s *Scheduler) releaseKey(k key, email string, now time.Time) {
 	s.mu.Lock()
-	_, ok := s.entries[k]
-	if ok {
+	cur, ok := s.entries[k]
+	released := ok && (email == "" || cur.email == email)
+	if released {
 		delete(s.entries, k)
 	}
 	s.mu.Unlock()
-	if ok && s.store != nil {
+	if released && s.store != nil {
 		if err := s.store.ReleaseGatewaySession(context.Background(), k.machine, k.session, k.group, now); err != nil {
 			s.log.Warn("lease: 持久化会话释放失败", "machine", k.machine, "err", err)
 		}

@@ -22,6 +22,9 @@ func (p *Pool) Pick(ctx context.Context, group model.Group, exclude []string) (m
 	}
 	var tempErr error // 最近一次取令牌的临时错误；出现后本次 Pick 不再改动 current
 	for {
+		if err := ctx.Err(); err != nil {
+			return model.Lease{}, err
+		}
 		now := p.now()
 		p.mu.Lock()
 		var email, detail string
@@ -29,10 +32,6 @@ func (p *Pool) Pick(ctx context.Context, group model.Group, exclude []string) (m
 			email = p.chooseAny(skip)
 		} else {
 			email, detail = p.choose(group, skip, tempErr == nil, now)
-		}
-		var project string
-		if email != "" {
-			project = p.accounts[email].Project
 		}
 		p.mu.Unlock()
 		if email == "" {
@@ -46,8 +45,28 @@ func (p *Pool) Pick(ctx context.Context, group model.Group, exclude []string) (m
 			p.addEvent(model.EventSwitch, email, group, detail)
 		}
 		tok, err := p.Token(ctx, email, false)
+		if err := ctx.Err(); err != nil {
+			return model.Lease{}, err
+		}
 		if err == nil {
-			return model.Lease{Email: email, AccessToken: tok, Project: project}, nil
+			now = p.now()
+			p.mu.Lock()
+			var why string
+			if group == "" {
+				why = p.blocked(email, skip)
+			} else {
+				_, why = p.eligible(email, group, skip, now)
+			}
+			var project string
+			if why == "" {
+				project = p.accounts[email].Project
+			}
+			p.mu.Unlock()
+			if why == "" {
+				return model.Lease{Email: email, AccessToken: tok, Project: project}, nil
+			}
+			skip[email] = true
+			continue
 		}
 		// 账号问题已由 Token 改了状态；临时错误只在本次跳过该号
 		skip[email] = true

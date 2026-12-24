@@ -5,9 +5,12 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/riba2534/agy-rotate/internal/lease"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
@@ -421,4 +424,475 @@ func TestMarkUsedLeavesCheckedAtToCheck(t *testing.T) {
 	got := e.st.account(t, "a@x")
 	eq(t, "LastUsedAt", got.LastUsedAt, t0.Add(2*time.Minute))
 	eq(t, "刷新没执行时 CheckedAt 不变", got.CheckedAt, t0)
+}
+
+func TestLeaseForGroupEligibility(t *testing.T) {
+	expiredQuota := pro(0, 1)
+	expiredQuota.Groups[0].Buckets[0].ResetTime = t0.Add(-time.Minute)
+
+	disabled := acct("off@x", pro(1, 1))
+	disabled.Enabled = false
+	reauth := acct("reauth@x", pro(1, 1))
+	reauth.Status = model.StatusReauthRequired
+	noRT := acct("nort@x", pro(1, 1))
+	noRT.RefreshToken = ""
+
+	e := newEnv(t, []model.Account{
+		acct("a@x", pro(1, 1)),
+		acct("zero@x", pro(0, 1)),
+		acct("free@x", free(1)),
+		acct("unknown@x", nil),
+		acct("expired@x", expiredQuota),
+		acct("low@x", pro(0.05, 1)),
+		disabled,
+		reauth,
+		noRT,
+	})
+	ctx := context.Background()
+
+	// 不存在的账号保留 ErrNotFound 语义。
+	for _, g := range []model.Group{gem, ""} {
+		if _, err := e.p.LeaseFor(ctx, "missing@x", g); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("LeaseFor(missing, %q) 应返回 ErrNotFound，得到 %v", g, err)
+		}
+	}
+
+	// 账号本身不可用时，推理和非推理分组均拒绝。
+	for _, email := range []string{"off@x", "reauth@x", "nort@x"} {
+		for _, g := range []model.Group{gem, ""} {
+			if _, err := e.p.LeaseFor(ctx, email, g); err == nil {
+				t.Fatalf("LeaseFor(%s, %q) 应拒绝不可用账号", email, g)
+			}
+		}
+	}
+
+	// 分组冷却仅阻止目标分组，不影响其他分组和非推理请求；到期后恢复。
+	e.p.Report(ctx, model.Attempt{Email: "a@x", Group: gem, Status: 429, Body: []byte(retryBody("90s"))})
+	if _, err := e.p.LeaseFor(ctx, "a@x", gem); err == nil || !strings.Contains(err.Error(), "冷却中") {
+		t.Fatalf("冷却中的分组应被拒绝，得到 %v", err)
+	}
+	if l, err := e.p.LeaseFor(ctx, "a@x", p3); err != nil || l.Email != "a@x" {
+		t.Fatalf("其他分组应保持可用，得到 %+v, %v", l, err)
+	}
+	if l, err := e.p.LeaseFor(ctx, "a@x", ""); err != nil || l.Email != "a@x" {
+		t.Fatalf("非推理分组应忽略冷却，得到 %+v, %v", l, err)
+	}
+	e.clk.Advance(91 * time.Second)
+	if l, err := e.p.LeaseFor(ctx, "a@x", gem); err != nil || l.Email != "a@x" {
+		t.Fatalf("冷却到期后应恢复可用，得到 %+v, %v", l, err)
+	}
+
+	// 额度耗尽仅阻止耗尽分组；非推理和其他分组仍可用。
+	if _, err := e.p.LeaseFor(ctx, "zero@x", gem); err == nil || !strings.Contains(err.Error(), "额度已用尽") {
+		t.Fatalf("耗尽分组应被拒绝，得到 %v", err)
+	}
+	if l, err := e.p.LeaseFor(ctx, "zero@x", p3); err != nil || l.Email != "zero@x" {
+		t.Fatalf("未耗尽分组应保持可用，得到 %+v, %v", l, err)
+	}
+	if l, err := e.p.LeaseFor(ctx, "zero@x", ""); err != nil || l.Email != "zero@x" {
+		t.Fatalf("非推理分组应忽略额度，得到 %+v, %v", l, err)
+	}
+
+	// 缺少分组额度（免费号无 3P）拒绝该分组，保留已有分组。
+	if _, err := e.p.LeaseFor(ctx, "free@x", p3); err == nil || !strings.Contains(err.Error(), "没有") {
+		t.Fatalf("缺少目标分组时应被拒绝，得到 %v", err)
+	}
+	if l, err := e.p.LeaseFor(ctx, "free@x", gem); err != nil || l.Email != "free@x" {
+		t.Fatalf("免费号 Gemini 组应可用，得到 %+v, %v", l, err)
+	}
+
+	// 额度未知、重置时间已过、剩余正额度低于换号阈值均保留租约可用。
+	for _, email := range []string{"unknown@x", "expired@x", "low@x"} {
+		l, err := e.p.LeaseFor(ctx, email, gem)
+		if err != nil || l.Email != email {
+			t.Fatalf("LeaseFor(%s, gemini) 应保留可用，得到 %+v, %v", email, l, err)
+		}
+	}
+}
+
+func TestLeaseForCanceledContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := acct("a@x", pro(1, 1))
+		a.AccessExpiry = t0 // 需要刷新
+		e := newEnv(t, []model.Account{a, acct("cached@x", pro(1, 1))})
+
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := e.p.LeaseFor(canceled, "cached@x", gem); !errors.Is(err, context.Canceled) {
+			t.Fatalf("已取消 ctx（缓存令牌）应返回 context.Canceled，得到 %v", err)
+		}
+		if _, err := e.p.LeaseFor(canceled, "a@x", gem); !errors.Is(err, context.Canceled) {
+			t.Fatalf("已取消 ctx（需刷新）应返回 context.Canceled，得到 %v", err)
+		}
+		eq(t, "已取消 ctx 不应发起刷新", e.api.refreshCount("a@x"), 0)
+
+		// 等待在途刷新期间取消 ctx，应立即返回 context.Canceled。
+		gate := make(chan struct{})
+		e.api.set(func(f *fakeAPI) { f.refreshGate = gate })
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := e.p.Token(context.Background(), "a@x", false)
+			leaderDone <- err
+		}()
+		synctest.Wait()
+		eq(t, "首个刷新已启动", e.api.refreshCount("a@x"), 1)
+
+		waitCtx, waitCancel := context.WithCancel(context.Background())
+		leaseDone := make(chan error, 1)
+		go func() {
+			_, err := e.p.LeaseFor(waitCtx, "a@x", gem)
+			leaseDone <- err
+		}()
+		synctest.Wait() // 等待 LeaseFor 阻塞在 flight.do 的 select 上
+		waitCancel()
+		synctest.Wait()
+		select {
+		case err := <-leaseDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("等待刷新期间取消应返回 context.Canceled，得到 %v", err)
+			}
+		default:
+			close(gate)
+			t.Fatal("LeaseFor 取消后没有立即返回")
+		}
+		close(gate)
+		if err := <-leaderDone; err != nil {
+			t.Fatalf("首个刷新不应受等待者取消影响：%v", err)
+		}
+	})
+}
+
+func TestPickCanceledWhileWaitingOnTokenRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := acct("a@x", pro(1, 1)), acct("b@x", pro(0.8, 1))
+		a.AccessExpiry, b.AccessExpiry = t0, t0
+		e := newEnv(t, []model.Account{a, b}, "current.gemini", "a@x")
+
+		// 已取消的 ctx 直接返回，不挑选也不刷新。
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := e.p.Pick(canceled, gem, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("已取消 ctx 应返回 context.Canceled，得到 %v", err)
+		}
+		eq(t, "a 刷新次数", e.api.refreshCount("a@x"), 0)
+		eq(t, "b 刷新次数", e.api.refreshCount("b@x"), 0)
+
+		// 启动 a@x 的在途刷新并阻塞在 refreshGate。
+		gate := make(chan struct{})
+		e.api.set(func(f *fakeAPI) { f.refreshGate = gate })
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := e.p.Token(context.Background(), "a@x", false)
+			leaderDone <- err
+		}()
+		synctest.Wait()
+		eq(t, "a@x 刷新已启动", e.api.refreshCount("a@x"), 1)
+
+		pickCtx, pickCancel := context.WithCancel(context.Background())
+		pickDone := make(chan error, 1)
+		go func() {
+			_, err := e.p.Pick(pickCtx, gem, nil)
+			pickDone <- err
+		}()
+		synctest.Wait() // 等待 Pick 进入 flight.do 并阻塞在 select 上
+		pickCancel()
+		synctest.Wait()
+
+		select {
+		case err := <-pickDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("等待刷新期间取消应返回 context.Canceled，得到 %v", err)
+			}
+		default:
+			close(gate)
+			t.Fatal("Pick 取消后没有立即返回")
+		}
+		eq(t, "取消后不应循环刷新第二个账号", e.api.refreshCount("b@x"), 0)
+		eq(t, "取消后不应重复刷新第一个账号", e.api.refreshCount("a@x"), 1)
+		eq(t, "取消后不应切换 current", e.st.setting("current.gemini"), "a@x")
+		eq(t, "取消后不应写 switch 事件", len(e.st.eventsOf(model.EventSwitch)), 0)
+
+		close(gate)
+		if err := <-leaderDone; err != nil {
+			t.Fatalf("在途刷新应继续完成：%v", err)
+		}
+	})
+}
+
+func TestFlightDoAlreadyCanceledDoesNotStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var f flight[string]
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var called atomic.Int32
+		if _, err := f.do(canceled, "k", func(context.Context) (string, error) {
+			called.Add(1)
+			return "ok", nil
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("已取消 ctx 应返回 context.Canceled，得到 %v", err)
+		}
+		eq(t, "已取消 ctx 不应启动 fn", called.Load(), int32(0))
+
+		// 正常调用方启动 flight 后，自身 ctx 取消不会中断 flight 本体，其他等待者仍可复用结果。
+		gate := make(chan struct{})
+		leaderCtx, leaderCancel := context.WithCancel(context.Background())
+		leaderDone := make(chan string, 1)
+		leaderErr := make(chan error, 1)
+		go func() {
+			v, err := f.do(leaderCtx, "k", func(ctx context.Context) (string, error) {
+				<-gate
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				return "shared", nil
+			})
+			leaderDone <- v
+			leaderErr <- err
+		}()
+		synctest.Wait() // leader 已进入 fn 并阻塞在 gate 上
+
+		// 另一个等待者加入 flight；随后取消 leaderCtx（验证 WithoutCancel）以及取消第三个等待者。
+		beneficiaryDone := make(chan string, 1)
+		beneficiaryErr := make(chan error, 1)
+		go func() {
+			v, err := f.do(context.Background(), "k", func(context.Context) (string, error) {
+				t.Error("等待者不应重新启动 fn")
+				return "", nil
+			})
+			beneficiaryDone <- v
+			beneficiaryErr <- err
+		}()
+
+		waitCtx, waitCancel := context.WithCancel(context.Background())
+		waitDone := make(chan error, 1)
+		go func() {
+			_, err := f.do(waitCtx, "k", func(context.Context) (string, error) {
+				t.Error("等待者不应重新启动 fn")
+				return "", nil
+			})
+			waitDone <- err
+		}()
+		synctest.Wait() // 两个等待者都已阻塞在 flight.do 的 select 上
+		leaderCancel()
+		waitCancel()
+		synctest.Wait()
+
+		select {
+		case err := <-waitDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("等待者取消应返回 context.Canceled，得到 %v", err)
+			}
+		default:
+			close(gate)
+			t.Fatal("等待者取消后没有提前返回")
+		}
+
+		close(gate)
+		if err := <-leaderErr; err != nil {
+			t.Fatalf("leader 应正常完成，得到 %v", err)
+		}
+		eq(t, "leader 结果", <-leaderDone, "shared")
+		if err := <-beneficiaryErr; err != nil {
+			t.Fatalf("同 key 等待者应复用结果，得到 %v", err)
+		}
+		eq(t, "等待者结果", <-beneficiaryDone, "shared")
+	})
+}
+
+func TestLeaseForAndPickRevalidateAfterTokenRefresh(t *testing.T) {
+	t.Run("LeaseFor", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			a := acct("a@x", pro(1, 1))
+			a.AccessExpiry = t0 // 触发刷新
+			e := newEnv(t, []model.Account{a})
+			gate := make(chan struct{})
+			e.api.set(func(f *fakeAPI) { f.refreshGate = gate })
+
+			leaseErr := make(chan error, 1)
+			go func() {
+				_, err := e.p.LeaseFor(context.Background(), "a@x", gem)
+				leaseErr <- err
+			}()
+			synctest.Wait()
+			eq(t, "a@x 刷新已启动", e.api.refreshCount("a@x"), 1)
+
+			// 刷新期间其他会话回报 429 冷却；放行刷新后 LeaseFor 必须复检并拒绝。
+			e.p.Report(context.Background(), model.Attempt{
+				Email: "a@x", Group: gem, Status: 429, Body: []byte(retryBody("90s")),
+			})
+			close(gate)
+			if err := <-leaseErr; err == nil || !strings.Contains(err.Error(), "冷却中") {
+				t.Fatalf("刷新期间被冷却后 LeaseFor 应拒绝，得到 %v", err)
+			}
+		})
+	})
+
+	t.Run("Pick", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			a := acct("a@x", pro(1, 1))
+			a.AccessExpiry = t0 // 触发刷新
+			e := newEnv(t, []model.Account{a, acct("b@x", pro(0.8, 1))}, "current.gemini", "a@x")
+			gate := make(chan struct{})
+			e.api.set(func(f *fakeAPI) { f.refreshGate = gate })
+
+			type pickResult struct {
+				lease model.Lease
+				err   error
+			}
+			resCh := make(chan pickResult, 1)
+			go func() {
+				l, err := e.p.Pick(context.Background(), gem, nil)
+				resCh <- pickResult{lease: l, err: err}
+			}()
+			synctest.Wait()
+			eq(t, "a@x 刷新已启动", e.api.refreshCount("a@x"), 1)
+
+			// 刷新期间 a@x 进入冷却；放行后 Pick 应复检失效并改选健康的 b@x。
+			e.p.Report(context.Background(), model.Attempt{
+				Email: "a@x", Group: gem, Status: 429, Body: []byte(retryBody("90s")),
+			})
+			close(gate)
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("Pick 应改选健康账号，得到错误 %v", res.err)
+			}
+			eq(t, "改选账号", res.lease.Email, "b@x")
+		})
+	})
+}
+
+func TestSchedulerSharedAccount429CooldownSwitchesSecondSession(t *testing.T) {
+	e := newEnv(t, []model.Account{
+		acct("a@x", pro(1, 1)),
+		acct("b@x", pro(0.8, 1)),
+	}, "current.gemini", "a@x", "current.3p", "a@x")
+	s, err := lease.New(lease.Config{Base: e.p, Accounts: e.p, Now: e.clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx1 := lease.WithIdentity(context.Background(), lease.Identity{MachineID: "m1", SessionID: "s1"})
+	ctx2 := lease.WithIdentity(context.Background(), lease.Identity{MachineID: "m1", SessionID: "s2"})
+
+	for _, tc := range []struct {
+		ctx context.Context
+		g   model.Group
+	}{{ctx1, gem}, {ctx2, gem}, {ctx2, p3}} {
+		l, err := s.Pick(tc.ctx, tc.g, nil)
+		if err != nil || l.Email != "a@x" {
+			t.Fatalf("初始 Pick(%s) = %+v, %v，期望 a@x", tc.g, l, err)
+		}
+	}
+
+	if !s.Report(ctx1, model.Attempt{Email: "a@x", Group: gem, Status: 429, Body: []byte(retryBody("90s"))}) {
+		t.Fatal("429 应通知换号")
+	}
+	if l, err := s.Pick(ctx2, gem, nil); err != nil || l.Email != "b@x" {
+		t.Fatalf("s2 Gemini 应感知分组冷却并切到 b@x，得到 %+v, %v", l, err)
+	}
+	if l, err := s.Pick(ctx2, gem, nil); err != nil || l.Email != "b@x" {
+		t.Fatalf("s2 Gemini 切换后应保持在 b@x，得到 %+v, %v", l, err)
+	}
+	if l, err := s.Pick(ctx2, p3, nil); err != nil || l.Email != "a@x" {
+		t.Fatalf("s2 3P 组不受 Gemini 组冷却影响，应继续固定在 a@x，得到 %+v, %v", l, err)
+	}
+}
+
+func TestSchedulerQuotaRefreshEligibility(t *testing.T) {
+	expired := pro(0, 1)
+	expired.Groups[0].Buckets[0].ResetTime = t0.Add(-time.Minute)
+
+	cases := []struct {
+		name            string
+		initialQuota    *model.Quota
+		refreshedQuota  *model.Quota
+		targetGroup     model.Group
+		otherGroup      model.Group
+		wantTarget      string
+		wantOther       string
+		wantFreshTarget string
+	}{
+		{
+			name:           "exhausted_switches_affected_group",
+			initialQuota:   pro(1, 1),
+			refreshedQuota: pro(0, 1),
+			targetGroup:    gem,
+			otherGroup:     p3,
+			wantTarget:     "b@x",
+			wantOther:      "a@x",
+		},
+		{
+			name:           "removed_group_switches_affected_group",
+			initialQuota:   pro(1, 1),
+			refreshedQuota: free(1),
+			targetGroup:    p3,
+			otherGroup:     gem,
+			wantTarget:     "b@x",
+			wantOther:      "a@x",
+		},
+		{
+			name:         "unknown_quota_retains_pin",
+			initialQuota: nil,
+			targetGroup:  gem,
+			wantTarget:   "a@x",
+		},
+		{
+			name:           "expired_window_retains_pin",
+			initialQuota:   pro(1, 1),
+			refreshedQuota: expired,
+			targetGroup:    gem,
+			wantTarget:     "a@x",
+		},
+		{
+			name:            "below_threshold_retains_pin",
+			initialQuota:    pro(0.5, 1),
+			refreshedQuota:  pro(0.05, 1),
+			targetGroup:     gem,
+			wantTarget:      "a@x",
+			wantFreshTarget: "b@x",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, []model.Account{
+				acct("a@x", tc.initialQuota),
+				acct("b@x", pro(1, 1)),
+			}, "current.gemini", "a@x", "current.3p", "a@x")
+			s, err := lease.New(lease.Config{Base: e.p, Accounts: e.p, Now: e.clk.Now})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx1 := lease.WithIdentity(context.Background(), lease.Identity{MachineID: "m1", SessionID: "s1"})
+			ctx2 := lease.WithIdentity(context.Background(), lease.Identity{MachineID: "m1", SessionID: "s2"})
+
+			if l, err := s.Pick(ctx1, tc.targetGroup, nil); err != nil || l.Email != "a@x" {
+				t.Fatalf("初始 Pick(%s) = %+v, %v", tc.targetGroup, l, err)
+			}
+			if tc.otherGroup != "" {
+				if l, err := s.Pick(ctx1, tc.otherGroup, nil); err != nil || l.Email != "a@x" {
+					t.Fatalf("初始 Pick(%s) = %+v, %v", tc.otherGroup, l, err)
+				}
+			}
+			if tc.refreshedQuota != nil {
+				e.api.set(func(f *fakeAPI) { f.quota["a@x"] = tc.refreshedQuota })
+				if err := e.p.RefreshQuota(context.Background(), "a@x"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.wantFreshTarget != "" {
+				if l, err := s.Pick(ctx2, tc.targetGroup, nil); err != nil || l.Email != tc.wantFreshTarget {
+					t.Fatalf("新会话 Pick(%s) = %+v, %v，期望 %s", tc.targetGroup, l, err, tc.wantFreshTarget)
+				}
+			}
+			if l, err := s.Pick(ctx1, tc.targetGroup, nil); err != nil || l.Email != tc.wantTarget {
+				t.Fatalf("刷新后 Pick(%s) = %+v, %v，期望 %s", tc.targetGroup, l, err, tc.wantTarget)
+			}
+			if tc.otherGroup != "" {
+				if l, err := s.Pick(ctx1, tc.otherGroup, nil); err != nil || l.Email != tc.wantOther {
+					t.Fatalf("其他分组 Pick(%s) = %+v, %v，期望 %s", tc.otherGroup, l, err, tc.wantOther)
+				}
+			}
+		})
+	}
 }
