@@ -169,71 +169,21 @@ func TestServerURLDiscoversCustomWebPortFromCompose(t *testing.T) {
 		wantProxy string
 	}{
 		{
-			name:      "无 compose 时回退默认端口",
-			compose:   "",
+			name:      "无 compose 时用默认端口",
 			wantURL:   "http://127.0.0.1:18120",
 			wantProxy: "127.0.0.1:18121",
 		},
 		{
-			name:      "WEB_LISTEN 在前时仍优先 PUBLIC_URL 并剥离行内注释和引号",
-			compose:   "      # AGY_ROTATE_PUBLIC_URL: https://commented.invalid\r\n      AGY_ROTATE_WEB_LISTEN : ' 0.0.0.0:18220 ' # dashboard\r\n      AGY_ROTATE_PUBLIC_URL: \" https://gw.example.test/ \" # prod\r\n      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:18221 # proxy\r\n",
+			name:      "去掉引号和行内注释，跳过注释行",
+			compose:   "      # AGY_ROTATE_PUBLIC_URL: https://commented.invalid\r\n      AGY_ROTATE_PUBLIC_URL: \"https://gw.example.test/\" # prod\r\n      AGY_ROTATE_PROXY_LISTEN: '0.0.0.0:18221' # proxy\r\n",
 			wantURL:   "https://gw.example.test",
 			wantProxy: "127.0.0.1:18221",
 		},
 		{
-			name:      "未加引号的 PUBLIC_URL 行内注释剥离",
-			compose:   "      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:18220/ # local\n",
-			wantURL:   "http://127.0.0.1:18220",
-			wantProxy: "127.0.0.1:18121",
-		},
-		{
-			name:      "仅配置带引号和行内注释的 WEB_LISTEN 与 PROXY_LISTEN",
-			compose:   "      \"AGY_ROTATE_WEB_LISTEN\" : ' 0.0.0.0:18220 ' # dashboard\n      AGY_ROTATE_PROXY_LISTEN: \"0.0.0.0:18221\" # proxy\n",
-			wantURL:   "http://127.0.0.1:18220",
-			wantProxy: "127.0.0.1:18221",
-		},
-		{
-			name:      "模板变量或非法 PUBLIC_URL 回退到 WEB_LISTEN",
-			compose:   "      AGY_ROTATE_PUBLIC_URL: ${AGY_ROTATE_PUBLIC_URL}\n      AGY_ROTATE_PUBLIC_URL: http://:18220\n      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:\n      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:0\n      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:65536\n      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:18220?x=1\n      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:18220#frag\n      AGY_ROTATE_PUBLIC_URL: \"mismatched'\n      AGY_ROTATE_WEB_LISTEN: [::]:18220\n",
-			wantURL:   "http://127.0.0.1:18220",
-			wantProxy: "127.0.0.1:18121",
-		},
-		{
-			name:      "带正号、前导零、越界或非法监听端口均回退默认端口",
-			compose:   "      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:+18220\n      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:018220\n      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:0\n      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:65536\n      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:${WEB_PORT}\n      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:+18221\n      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:abc\n",
+			name:      "未展开的变量用默认端口",
+			compose:   "      AGY_ROTATE_PUBLIC_URL: ${AGY_ROTATE_PUBLIC_URL}\n      AGY_ROTATE_PROXY_LISTEN: ${AGY_ROTATE_PROXY_LISTEN}\n",
 			wantURL:   "http://127.0.0.1:18120",
 			wantProxy: "127.0.0.1:18121",
-		},
-		{
-			name:      "多个有效配置时保持首个有效值优先",
-			compose:   "      AGY_ROTATE_PUBLIC_URL: https://first.example.test\n      AGY_ROTATE_PUBLIC_URL: https://second.example.test\n      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:18221\n      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:19221\n",
-			wantURL:   "https://first.example.test",
-			wantProxy: "127.0.0.1:18221",
-		},
-		{
-			name:      "多个有效 WEB_LISTEN 时首个有效值优先",
-			compose:   "      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:18220\n      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:19220\n",
-			wantURL:   "http://127.0.0.1:18220",
-			wantProxy: "127.0.0.1:18121",
-		},
-		{
-			name: "YAML 锚点复用环境变量不回退",
-			compose: `x-agy: &agy-env
-  AGY_ROTATE_WEB_LISTEN: 0.0.0.0:18220
-  AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:18221
-services:
-  agy-rotate:
-    image: agy-rotate:local
-    environment: *agy-env
-`,
-			wantURL:   "http://127.0.0.1:18220",
-			wantProxy: "127.0.0.1:18221",
-		},
-		{
-			name:      "带标量锚点的环境变量正常解析",
-			compose:   "      AGY_ROTATE_PUBLIC_URL: &pub \"https://gw.example.test/\" # anchored\n      AGY_ROTATE_PROXY_LISTEN: &proxy \"0.0.0.0:18221\"\n",
-			wantURL:   "https://gw.example.test",
-			wantProxy: "127.0.0.1:18221",
 		},
 	}
 
@@ -269,13 +219,24 @@ services:
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:18220\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:18220\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if got := serverURL(); got != "http://127.0.0.1:19999" {
 			t.Fatalf("serverURL() = %q, want http://127.0.0.1:19999", got)
 		}
 	})
+}
+
+func TestInvalidServiceAddressReturnsError(t *testing.T) {
+	t.Setenv("AGY_ROTATE_SERVER", "http://127.0.0.1:${PORT}")
+	t.Setenv("AGY_ROTATE_PROXY", "127.0.0.1:${PORT}")
+	if _, err := fetchCAPEM(t.Context()); err == nil {
+		t.Error("地址非法时 fetchCAPEM 应返回错误")
+	}
+	if err := probeProxyHealth(t.Context()); err == nil {
+		t.Error("地址非法时 probeProxyHealth 应返回错误")
+	}
 }
 
 func TestFetchValidatedCAPEMRejectsForeignCA(t *testing.T) {

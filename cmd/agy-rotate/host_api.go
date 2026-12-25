@@ -11,11 +11,9 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -27,8 +25,8 @@ func serverURL() string {
 	if value := deploymentEnvValue("AGY_ROTATE_PUBLIC_URL"); value != "" {
 		return strings.TrimRight(value, "/")
 	}
-	if value := deploymentServerURL(); value != "" {
-		return value
+	if value := deploymentComposeValue("AGY_ROTATE_PUBLIC_URL"); strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
+		return strings.TrimRight(value, "/")
 	}
 	return fmt.Sprintf("http://127.0.0.1:%d", defaultWebPort)
 }
@@ -54,132 +52,28 @@ func deploymentEnvValue(key string) string {
 	return strings.TrimSpace(readEnvFile(path)[key])
 }
 
-func deploymentServerURL() string {
-	var publicURL, webListenURL string
-	for _, line := range deploymentComposeLines() {
-		key, value, ok := parseComposeKV(line)
-		if !ok {
-			continue
-		}
-		switch key {
-		case "AGY_ROTATE_PUBLIC_URL":
-			if publicURL == "" && isLiteralHTTPURL(value) {
-				publicURL = strings.TrimRight(value, "/")
-			}
-		case "AGY_ROTATE_WEB_LISTEN":
-			if webListenURL == "" {
-				if port := parseListenPort(value); port != "" {
-					webListenURL = "http://" + net.JoinHostPort("127.0.0.1", port)
-				}
-			}
-		}
+func deploymentProxyAddr() string {
+	_, port, err := net.SplitHostPort(deploymentComposeValue("AGY_ROTATE_PROXY_LISTEN"))
+	if err != nil || port == "" {
+		return ""
 	}
-	if publicURL != "" {
-		return publicURL
-	}
-	return webListenURL
+	return net.JoinHostPort("127.0.0.1", port)
 }
 
-func deploymentProxyAddr() string {
-	for _, line := range deploymentComposeLines() {
-		key, value, ok := parseComposeKV(line)
-		if !ok || key != "AGY_ROTATE_PROXY_LISTEN" {
-			continue
-		}
-		if port := parseListenPort(value); port != "" {
-			return net.JoinHostPort("127.0.0.1", port)
+// deploymentComposeValue 从 compose.yaml 读取一个环境变量，只认 setup 模板写出的 `KEY: value` 形式。
+func deploymentComposeValue(key string) string {
+	raw, err := os.ReadFile(filepath.Join(homeDir(), ".config", "agy-rotate-docker", "compose.yaml"))
+	if err != nil {
+		return ""
+	}
+	for line := range strings.Lines(string(raw)) {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if ok && k == key {
+			v, _, _ = strings.Cut(v, " #")
+			return strings.Trim(strings.TrimSpace(v), "\"'")
 		}
 	}
 	return ""
-}
-
-func deploymentComposeLines() []string {
-	path := filepath.Join(homeDir(), ".config", "agy-rotate-docker", "compose.yaml")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	return strings.Split(string(raw), "\n")
-}
-
-func parseComposeKV(line string) (string, string, bool) {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-		return "", "", false
-	}
-	key, rawVal, ok := strings.Cut(trimmed, ":")
-	if !ok {
-		return "", "", false
-	}
-	key = parseComposeScalar(key)
-	if !strings.HasPrefix(key, "AGY_ROTATE_") {
-		return "", "", false
-	}
-	value := parseComposeScalar(rawVal)
-	if value == "" {
-		return "", "", false
-	}
-	return key, value, true
-}
-
-func parseComposeScalar(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || s[0] == '#' {
-		return ""
-	}
-	if s[0] == '&' {
-		if i := strings.IndexAny(s, " \t"); i > 1 {
-			s = strings.TrimSpace(s[i+1:])
-		}
-		if s == "" || s[0] == '#' {
-			return ""
-		}
-	}
-	if q := s[0]; q == '"' || q == '\'' {
-		end := strings.IndexByte(s[1:], q)
-		if end < 0 {
-			return ""
-		}
-		rawRest := s[end+2:]
-		rest := strings.TrimSpace(rawRest)
-		if rest != "" && ((rawRest[0] != ' ' && rawRest[0] != '\t') || !strings.HasPrefix(rest, "#")) {
-			return ""
-		}
-		return strings.TrimSpace(s[1 : end+1])
-	}
-	for i := 1; i < len(s); i++ {
-		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
-			return strings.TrimSpace(s[:i])
-		}
-	}
-	return s
-}
-
-func isLiteralHTTPURL(raw string) bool {
-	if raw == "" || strings.ContainsAny(raw, "$#? \t\r\n") {
-		return false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
-		return false
-	}
-	if port := u.Port(); port != "" && !validPort(port) {
-		return false
-	}
-	return true
-}
-
-func parseListenPort(addr string) string {
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil || !validPort(port) {
-		return ""
-	}
-	return port
-}
-
-func validPort(port string) bool {
-	n, err := strconv.ParseUint(port, 10, 16)
-	return err == nil && n >= 1 && strconv.FormatUint(n, 10) == port
 }
 
 // localHTTP 访问本机服务，不走环境变量里的代理。

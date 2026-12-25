@@ -75,7 +75,10 @@ func cmdDoctor(ctx context.Context, _ []string) error {
 }
 
 func probeProxyHealth(ctx context.Context) error {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+proxyAddr()+"/healthz", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+proxyAddr()+"/healthz", nil)
+	if err != nil {
+		return err
+	}
 	resp, err := localHTTP.Do(req)
 	if err != nil {
 		return err

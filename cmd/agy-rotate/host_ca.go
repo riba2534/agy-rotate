@@ -120,7 +120,10 @@ func fetchValidatedCAPEM(ctx context.Context) ([]byte, error) {
 }
 
 func fetchCAPEM(ctx context.Context) ([]byte, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL()+"/ca.pem", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, serverURL()+"/ca.pem", nil)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := localHTTP.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("连接 agy-rotate 服务失败（%s）：%w", serverURL(), err)
