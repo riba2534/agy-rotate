@@ -2,12 +2,17 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/riba2534/agy-rotate/internal/model"
 )
+
+const bootstrapTokenKey = "gateway.bootstrap_token"
 
 func scanMachine(row interface{ Scan(...any) error }) (model.Machine, error) {
 	var m model.Machine
@@ -27,6 +32,58 @@ func (s *Store) CreateMachine(ctx context.Context, m model.Machine) error {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, m.ID, m.Name, m.TokenHash, m.TokenPrefix, m.Enabled,
 		nanos(m.CreatedAt), nanos(m.LastSeenAt), m.LastIP, m.ClientVersion, m.Note)
 	return err
+}
+
+// RegisterMachineWithBootstrap 在单个 SQLite 事务内校验并消费一次性注册令牌，同时写入机器记录。
+// 令牌为空时返回 model.ErrBootstrapDisabled，不匹配时返回 model.ErrBootstrapInvalid，
+// 机器主键或令牌哈希冲突时返回 model.ErrConflict；任意步骤失败都会回滚事务。
+func (s *Store) RegisterMachineWithBootstrap(ctx context.Context, token string, m model.Machine) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		var stored string
+		err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, bootstrapTokenKey).Scan(&stored)
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.ErrBootstrapDisabled
+		}
+		if err != nil {
+			return err
+		}
+		want := strings.TrimSpace(stored)
+		if want == "" {
+			return model.ErrBootstrapDisabled
+		}
+		if subtle.ConstantTimeCompare([]byte(token), []byte(want)) != 1 {
+			return model.ErrBootstrapInvalid
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE settings SET value = '' WHERE key = ? AND value = ?`, bootstrapTokenKey, stored)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("store: 消费一次性注册令牌影响 %d 行", n)
+		}
+		res, err = tx.ExecContext(ctx, `INSERT INTO machines
+        (id, name, token_hash, token_prefix, enabled, created_at, last_seen_at, last_ip, client_version, note)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, m.ID, m.Name, m.TokenHash, m.TokenPrefix, m.Enabled,
+			nanos(m.CreatedAt), nanos(m.LastSeenAt), m.LastIP, m.ClientVersion, m.Note)
+		if err != nil {
+			return err
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return model.ErrConflict
+		}
+		if n != 1 {
+			return fmt.Errorf("store: 插入机器记录影响 %d 行", n)
+		}
+		return nil
+	})
 }
 
 func (s *Store) GetMachine(ctx context.Context, id string) (model.Machine, error) {
