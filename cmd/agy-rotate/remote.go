@@ -45,6 +45,7 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	name := fs.String("name", "", "机器名称")
 	real := fs.String("real", "", "原版 agy 路径")
 	dir := fs.String("dir", shimDir(), "shim 安装目录")
+	endpoint := fs.Bool("endpoint", false, "终端通过 CLOUD_CODE_URL 接入本地 agent，跳过 CA 安装")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -67,6 +68,11 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	if *name == "" {
 		*name, _ = os.Hostname()
 	}
+	path := filepath.Join(*dir, "agy")
+	realAgy, err := shimRealAgy(path, *real)
+	if err != nil {
+		return err
+	}
 	var out struct {
 		MachineID    string `json:"machine_id"`
 		MachineToken string `json:"machine_token"`
@@ -80,31 +86,28 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	if err := client.Save(client.Config{Server: *server, MachineID: out.MachineID, Name: *name}, out.MachineToken); err != nil {
 		return err
 	}
-	if _, err := certs.LoadOrCreate(client.Dir()); err != nil {
-		return err
-	}
-	if err := prepareClientCABundle(client.Dir()); err != nil {
-		fmt.Fprintf(os.Stderr, "警告：无法生成客户端 CA bundle：%v\n", err)
-	}
-	if err := trustClientCA(filepath.Join(client.Dir(), "ca.pem")); err != nil {
-		fmt.Fprintf(os.Stderr, "警告：无法自动信任本机 CA：%v\n请手动信任 %s\n", err, filepath.Join(client.Dir(), "ca.pem"))
-	}
-	if *real == "" {
-		var err error
-		*real, err = findRealAgy(filepath.Dir(filepath.Join(*dir, "agy")))
-		if err != nil {
+	mode := "direct"
+	if *endpoint {
+		mode = deploy.TerminalModeEndpoint
+	} else {
+		if _, err := certs.LoadOrCreate(client.Dir()); err != nil {
 			return err
+		}
+		if err := prepareClientCABundle(client.Dir()); err != nil {
+			fmt.Fprintf(os.Stderr, "警告：无法生成客户端 CA bundle：%v\n", err)
+		}
+		if err := trustClientCA(filepath.Join(client.Dir(), "ca.pem")); err != nil {
+			fmt.Fprintf(os.Stderr, "警告：无法自动信任本机 CA：%v\n请手动信任 %s\n", err, filepath.Join(client.Dir(), "ca.pem"))
 		}
 	}
 	binary, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	script, err := deploy.Shim(deploy.ShimParams{RealAgy: *real, ProxyAddr: proxyAddr(), TerminalMode: "direct", RemoteMode: true, ClientConfigDir: client.Dir(), AgentBinary: binary})
+	script, err := deploy.Shim(deploy.ShimParams{RealAgy: realAgy, ProxyAddr: proxyAddr(), TerminalMode: mode, RemoteMode: true, ClientConfigDir: client.Dir(), AgentBinary: binary})
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(*dir, "agy")
 	if _, err := os.Stat(path); err == nil && !isOurShim(path) {
 		return fmt.Errorf("%s 已存在且不是 agy-rotate 生成的", path)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {

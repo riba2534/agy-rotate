@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/riba2534/agy-rotate/deploy"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
@@ -45,16 +46,23 @@ func cmdDoctor(ctx context.Context, _ []string) error {
 		check("账号", e, fmt.Sprintf("可用 %d / 共 %d", active, len(st.Accounts)))
 	}
 
-	err = checkCATrust(ctx, proxyAddr())
-	if err != nil {
+	shim := filepath.Join(shimDir(), "agy")
+	sp, installed := readShim(shim)
+	resolved, lerr := exec.LookPath("agy")
+	// --dir 安装的 endpoint 也以 PATH 中实际生效的包装脚本为准。
+	if lerr == nil && resolved != shim {
+		if active, ok := readShim(resolved); ok && (active.TerminalMode == deploy.TerminalModeEndpoint || sp.TerminalMode == deploy.TerminalModeEndpoint) {
+			shim, sp, installed = resolved, active, true
+		}
+	}
+	if sp.TerminalMode == deploy.TerminalModeEndpoint {
+		fmt.Println("[提示] CA 信任：endpoint 模式无需检查")
+	} else if err := checkCATrust(ctx, proxyAddr()); err != nil {
 		fmt.Printf("[提示] CA 信任：未受信任（%v）。终端模式的 agy 不会走代理；运行 agy-rotate ca trust 修复。ACP 模式不受影响\n", err)
 	} else {
 		fmt.Println("[正常] CA 信任：通过代理访问 daily-cloudcode-pa 的 TLS 握手成功")
 	}
 
-	shim := filepath.Join(shimDir(), "agy")
-	sp, installed := readShim(shim)
-	resolved, lerr := exec.LookPath("agy")
 	switch {
 	case !installed:
 		fmt.Printf("[提示] 包装脚本：未安装（agy-rotate shim install）\n")
@@ -65,6 +73,8 @@ func cmdDoctor(ctx context.Context, _ []string) error {
 		mode := "只有 ACP 模式走代理"
 		if sp.TerminalMode == "proxy" {
 			mode = "终端模式和 ACP 模式都走代理"
+		} else if sp.TerminalMode == deploy.TerminalModeEndpoint {
+			mode = "终端模式通过 CLOUD_CODE_URL 接入，ACP 模式使用 --cloud_code_endpoint"
 		}
 		fmt.Printf("[正常] 包装脚本：%s（原版 %s，%s）\n", shim, sp.RealAgy, mode)
 	}

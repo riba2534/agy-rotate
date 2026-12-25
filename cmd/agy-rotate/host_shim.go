@@ -18,12 +18,16 @@ func shimDir() string { return filepath.Join(homeDir(), ".local", "bin") }
 
 func cmdShim(ctx context.Context, args []string) error {
 	if len(args) < 1 {
-		return errors.New("用法：agy-rotate shim install [--real 路径] [--dir 目录] [--force] | shim uninstall")
+		return errors.New("用法：agy-rotate shim install [--endpoint] [--real 路径] [--dir 目录] [--force] | shim uninstall")
 	}
 	fs := flag.NewFlagSet("shim", flag.ExitOnError)
 	dir := fs.String("dir", shimDir(), "包装脚本所在目录（要在 PATH 里排在原版 agy 前面）")
 	real := fs.String("real", "", "原版 agy 路径，默认从 PATH 里找")
 	force := fs.Bool("force", false, "覆盖不是本工具生成的同名文件")
+	var endpoint bool
+	if args[0] == "install" {
+		fs.BoolVar(&endpoint, "endpoint", false, "终端通过 CLOUD_CODE_URL 接入本机代理，无需信任 CA")
+	}
 	_ = fs.Parse(args[1:])
 	path := filepath.Join(*dir, "agy")
 
@@ -38,23 +42,54 @@ func cmdShim(ctx context.Context, args []string) error {
 		fmt.Println("已删除", path)
 		return nil
 	case "install":
-		return installShim(ctx, path, *real, *force)
+		return installShim(ctx, path, *real, *force, endpoint)
 	}
 	return fmt.Errorf("未知操作 %q", args[0])
 }
 
-func installShim(ctx context.Context, path, real string, force bool) error {
+// 只在检查冲突时跟随软链。Homebrew 升级会更换链目标，脚本要保留原入口。
+func shimRealAgy(path, real string) (string, error) {
 	if real == "" {
 		var err error
 		if real, err = findRealAgy(filepath.Dir(path)); err != nil {
-			return err
+			return "", err
 		}
+	}
+	// --force 可以替换独立的软链，但不能替换原版路径途经的任何一跳。
+	dst, _ := os.Lstat(path)
+	p := real
+	for range 40 {
+		src, err := os.Lstat(p)
+		if filepath.Clean(path) == filepath.Clean(p) || (dst != nil && err == nil && os.SameFile(dst, src)) {
+			return "", fmt.Errorf("包装脚本路径 %s 与原版 agy（%s）冲突，请用 --dir 指定其他目录", path, real)
+		}
+		if err != nil || src.Mode()&os.ModeSymlink == 0 {
+			return real, nil
+		}
+		target, err := os.Readlink(p)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(p), target)
+		}
+		p = target
+	}
+	return "", fmt.Errorf("原版 agy 的软链层数过多：%s", real)
+}
+
+func installShim(ctx context.Context, path, real string, force, endpoint bool) error {
+	real, err := shimRealAgy(path, real)
+	if err != nil {
+		return err
 	}
 	if _, err := os.Stat(path); err == nil && !isOurShim(path) && !force {
 		return fmt.Errorf("%s 已存在且不是 agy-rotate 生成的，加 --force 覆盖", path)
 	}
 	mode := "direct"
-	if err := checkCATrust(ctx, proxyAddr()); err == nil {
+	if endpoint {
+		mode = deploy.TerminalModeEndpoint
+	} else if err := checkCATrust(ctx, proxyAddr()); err == nil {
 		mode = "proxy"
 	}
 	script, err := deploy.Shim(deploy.ShimParams{RealAgy: real, ProxyAddr: proxyAddr(), TerminalMode: mode})
@@ -68,7 +103,9 @@ func installShim(ctx context.Context, path, real string, force bool) error {
 		return err
 	}
 	fmt.Printf("已安装 %s（原版 agy：%s）\n", path, real)
-	if mode == "proxy" {
+	if endpoint {
+		fmt.Println("终端模式通过 CLOUD_CODE_URL 接入本机代理，无需信任 CA")
+	} else if mode == "proxy" {
 		fmt.Println("终端模式和 ACP 模式都会走 agy-rotate 代理")
 	} else {
 		fmt.Println("ACP 模式会走代理；终端模式需要先运行 agy-rotate ca trust（安装后会自动更新本脚本）")
@@ -83,10 +120,10 @@ func installShim(ctx context.Context, path, real string, force bool) error {
 func refreshShimMode(ctx context.Context) error {
 	path := filepath.Join(shimDir(), "agy")
 	sp, ok := readShim(path)
-	if !ok || sp.RealAgy == "" {
+	if !ok || sp.RealAgy == "" || sp.TerminalMode == deploy.TerminalModeEndpoint {
 		return nil
 	}
-	return installShim(ctx, path, sp.RealAgy, false)
+	return installShim(ctx, path, sp.RealAgy, false, false)
 }
 
 // readShim 读取本工具生成的包装脚本；文件不存在或不是本工具生成的时 ok 为 false。
