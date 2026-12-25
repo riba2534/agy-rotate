@@ -22,11 +22,16 @@ func (s *server) authLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, maxBody, &body) {
 		return
 	}
-	if s.cfg.AdminAuth == nil || !s.cfg.AdminAuth.Login(w, r, body.Password) {
+	if s.cfg.AdminAuth == nil {
 		writeError(w, http.StatusUnauthorized, "密码错误或登录暂时被限速")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": s.cfg.AdminAuth.CSRFToken(r)})
+	csrf, ok := s.cfg.AdminAuth.Login(w, r, body.Password)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "密码错误或登录暂时被限速")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": csrf})
 }
 
 func (s *server) authLogout(w http.ResponseWriter, r *http.Request) {
@@ -35,11 +40,16 @@ func (s *server) authLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) authMe(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.AdminAuth == nil || !s.cfg.AdminAuth.Authorized(r) {
+	if s.cfg.AdminAuth == nil {
 		writeError(w, http.StatusUnauthorized, "未登录")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": s.cfg.AdminAuth.CSRFToken(r)})
+	csrf := s.cfg.AdminAuth.CSRFToken(r)
+	if csrf == "" {
+		writeError(w, http.StatusUnauthorized, "未登录")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": csrf})
 }
 
 func authManagerFromPassword(password string) (*auth.Manager, error) {
