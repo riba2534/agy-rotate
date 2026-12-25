@@ -473,3 +473,29 @@ func TestAttemptDecayWindowAndOpportunisticPruning(t *testing.T) {
 		}
 	})
 }
+
+func TestConcurrentWrongLoginsBoundPBKDF2(t *testing.T) {
+	m := testFastManager(t, "secret")
+	var calls, running, peak atomic.Int32
+	m.checkPassword = func(string) bool {
+		calls.Add(1)
+		n := running.Add(1)
+		defer running.Add(-1)
+		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+		return false
+	}
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() { postLogin(m, "192.0.2.1:1000", "wrong") })
+	}
+	wg.Wait()
+	if got := peak.Load(); got > maxVerifying {
+		t.Errorf("同时计算 %d 次，上限 %d", got, maxVerifying)
+	}
+	// 第 5 次失败落账时，其他名额里最多还有 maxVerifying-1 个正在计算。
+	if got, limit := calls.Load(), int32(attemptLimit+maxVerifying-1); got > limit {
+		t.Errorf("同一地址锁定前计算了 %d 次，上限 %d", got, limit)
+	}
+}

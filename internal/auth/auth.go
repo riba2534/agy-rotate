@@ -31,6 +31,7 @@ const (
 	attemptLock   = time.Minute
 	attemptWindow = 10 * time.Minute // 距上次失败（lastFail）的不活跃衰减窗口
 	pruneInterval = time.Minute
+	maxVerifying  = 4 // 同时计算 PBKDF2 的登录请求上限
 )
 
 type session struct {
@@ -48,6 +49,7 @@ type Manager struct {
 	salt []byte
 	hash []byte
 
+	verifying     chan struct{} // 容量为 maxVerifying 的名额
 	mu            sync.Mutex
 	sessions      map[string]session
 	attempts      map[string]attempt
@@ -64,13 +66,14 @@ func New(passwordHash string) (*Manager, error) {
 		return nil, err
 	}
 	return &Manager{
-		iter:     iter,
-		salt:     salt,
-		hash:     hash,
-		sessions: map[string]session{},
-		attempts: map[string]attempt{},
-		now:      time.Now,
-		TTL:      sessionTTL,
+		iter:      iter,
+		salt:      salt,
+		hash:      hash,
+		verifying: make(chan struct{}, maxVerifying),
+		sessions:  map[string]session{},
+		attempts:  map[string]attempt{},
+		now:       time.Now,
+		TTL:       sessionTTL,
 	}, nil
 }
 
@@ -151,14 +154,20 @@ func (m *Manager) verifyPassword(password string) bool {
 
 func (m *Manager) Login(w http.ResponseWriter, r *http.Request, password string) (string, bool) {
 	ip := clientIP(r)
-	m.mu.Lock()
-	now := m.now()
-	if now.Before(m.attempts[ip].until) {
-		m.mu.Unlock()
+	if m.locked(ip) {
 		return "", false
 	}
-	m.mu.Unlock()
-
+	// 校验不持有 m.mu，但要限制同时计算的数量，避免并发登录占满 CPU。
+	// 名额保留到失败计数落账；排队期间该地址可能已被锁定，计算前再查一次。
+	select {
+	case m.verifying <- struct{}{}:
+		defer func() { <-m.verifying }()
+	case <-r.Context().Done():
+		return "", false
+	}
+	if m.locked(ip) {
+		return "", false
+	}
 	ok := m.verifyPassword(password)
 
 	oldSID := ""
@@ -169,7 +178,7 @@ func (m *Manager) Login(w http.ResponseWriter, r *http.Request, password string)
 	}
 
 	m.mu.Lock()
-	now = m.now()
+	now := m.now()
 	m.pruneLocked(now)
 	a := m.attempts[ip]
 	if now.Before(a.until) {
@@ -206,6 +215,12 @@ func (m *Manager) Login(w http.ResponseWriter, r *http.Request, password string)
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: sid, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, Expires: expires, MaxAge: int(ttl.Seconds())})
 	http.SetCookie(w, &http.Cookie{Name: csrfName, Value: csrf, Path: "/", Secure: secure, SameSite: http.SameSiteLaxMode, Expires: expires, MaxAge: int(ttl.Seconds())})
 	return csrf, true
+}
+
+func (m *Manager) locked(ip string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.now().Before(m.attempts[ip].until)
 }
 
 // attemptExpired 判断单条失败记录是否已过锁定期且可清理：
