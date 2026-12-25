@@ -244,6 +244,7 @@ agy-rotate shim uninstall
 | `AGY_ROTATE_CLIENT_DIR` | 客户端配置目录 |
 | `AGY_ROTATE_REMOTE_SERVER` | 默认中心地址 |
 | `AGY_ROTATE_BYPASS` | 当前进程绕过代理 |
+| `AGY_ROTATE_ALLOW_LOGOUT` | 设为 `1` 时允许执行 `agy logout`，默认阻止 |
 | `AGY_ROTATE_SESSION_ID` | 为 shim 指定固定会话 ID |
 
 ## 命令行

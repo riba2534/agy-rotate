@@ -122,6 +122,64 @@ func TestShimQuotesPathsAndParsesBack(t *testing.T) {
 	}
 }
 
+func TestShimProtectsLogout(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "real-agy")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho \"ran:$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	down := ln.Addr().String()
+	ln.Close()
+
+	script, err := Shim(ShimParams{RealAgy: fake, ProxyAddr: down, TerminalMode: "direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := filepath.Join(dir, "agy")
+	if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(env []string, args ...string) (string, error) {
+		cmd := exec.Command(shim, args...)
+		cmd.Env = append([]string{"PATH=" + os.Getenv("PATH")}, env...)
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	t.Run("默认阻止 agy logout", func(t *testing.T) {
+		out, err := run(nil, "logout")
+		if err == nil {
+			t.Fatalf("预期被阻止，却执行成功: %s", out)
+		}
+		if strings.Contains(out, "ran:") {
+			t.Fatalf("不应执行原版 agy: %s", out)
+		}
+		if !strings.Contains(out, "AGY_ROTATE_ALLOW_LOGOUT=1") {
+			t.Fatalf("提示缺少放行说明: %s", out)
+		}
+	})
+	t.Run("AGY_ROTATE_ALLOW_LOGOUT=1 允许登出", func(t *testing.T) {
+		out, err := run([]string{"AGY_ROTATE_ALLOW_LOGOUT=1"}, "logout")
+		if err != nil || out != "ran:logout" {
+			t.Fatalf("got (%q, %v), want (ran:logout, nil)", out, err)
+		}
+	})
+	t.Run("AGY_ROTATE_BYPASS=1 允许登出", func(t *testing.T) {
+		out, err := run([]string{"AGY_ROTATE_BYPASS=1"}, "logout")
+		if err != nil || out != "ran:logout" {
+			t.Fatalf("got (%q, %v), want (ran:logout, nil)", out, err)
+		}
+	})
+	t.Run("非 logout 子命令不受影响", func(t *testing.T) {
+		out, err := run(nil, "-p", "logout")
+		if err != nil || out != "ran:-p logout" {
+			t.Fatalf("got (%q, %v), want (ran:-p logout, nil)", out, err)
+		}
+	})
+}
+
 func TestShimRemoteCleansTempFiles(t *testing.T) {
 	run := func(t *testing.T, agentBody string, wantOK bool) {
 		t.Helper()
