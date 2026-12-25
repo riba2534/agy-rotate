@@ -279,6 +279,25 @@ func TestFindAgyBinary(t *testing.T) {
 		}
 	})
 
+	t.Run("解析不了的脚本不挡住后面的 agy，都不可用时报它的错误", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		scriptDir := filepath.Join(root, "script")
+		realBin := filepath.Join(root, "real", "agy")
+		writeExec(t, filepath.Join(scriptDir, "agy"), "#!/bin/sh\nexec /opt/agy \"$@\"\n")
+		writeExec(t, realBin, "\x7fELF binary")
+		t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+filepath.Dir(realBin))
+		if got, err := FindAgyBinary(); err != nil || got != realBin {
+			t.Fatalf("got %q, %v; want %q", got, err, realBin)
+		}
+		t.Setenv("PATH", scriptDir)
+		if _, err := FindAgyBinary(); err == nil || !strings.Contains(err.Error(), "里面没有 exec") {
+			t.Fatalf("应报脚本解析错误，得到 %v", err)
+		}
+	})
+
 	t.Run("跳过不可执行文件、坏软链和相对 PATH 项", func(t *testing.T) {
 		root, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {

@@ -33,7 +33,9 @@ const (
 // FindAgyBinary 按 PATH 顺序找到本机 agy 的真实二进制：自动跳过本工具生成的 shim、
 // 不可执行文件、坏软链以及相对/空 PATH 项；如果是 Homebrew 等包装脚本，
 // 解析脚本里静态绝对路径的 exec 目标指向的文件（目标若仍指向本工具 shim 则继续向后查找）。
+// 解析不了的脚本先跳过，后面也没有可用的 agy 时才返回它的错误。
 func FindAgyBinary() (string, error) {
+	var firstErr error
 	seen := map[string]bool{}
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if dir == "" || !filepath.IsAbs(dir) {
@@ -46,11 +48,17 @@ func FindAgyBinary() (string, error) {
 		seen[cand] = true
 		target, ok, err := resolveAgyCandidate(cand, 0, map[string]bool{})
 		if err != nil {
-			return "", err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if ok {
 			return target, nil
 		}
+	}
+	if firstErr != nil {
+		return "", firstErr
 	}
 	return "", fmt.Errorf("找不到 agy：%w", exec.ErrNotFound)
 }
