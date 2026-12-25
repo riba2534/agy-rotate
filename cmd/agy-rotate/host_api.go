@@ -152,14 +152,3 @@ func writeEnvFile(path string, env map[string]string) error {
 	}
 	return fsutil.WriteFile(path, []byte(b.String()), 0o600)
 }
-
-// pathWithout 从 PATH 列表里去掉目录 dir。
-func pathWithout(path, dir string) string {
-	var keep []string
-	for _, d := range filepath.SplitList(path) {
-		if filepath.Clean(d) != filepath.Clean(dir) {
-			keep = append(keep, d)
-		}
-	}
-	return strings.Join(keep, string(os.PathListSeparator))
-}

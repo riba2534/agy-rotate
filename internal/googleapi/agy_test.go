@@ -253,4 +253,150 @@ func TestFindAgyBinary(t *testing.T) {
 			t.Error("应报错")
 		}
 	})
+
+	t.Run("跳过前面的 agy-rotate shim 及指向 shim 的软链", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimDir := filepath.Join(root, "shim-bin")
+		linkDir := filepath.Join(root, "link-bin")
+		realDir := filepath.Join(root, "real-bin")
+		shimPath := filepath.Join(shimDir, "agy")
+		writeExec(t, shimPath, "#!/bin/sh\n# agy-rotate shim\nREAL_AGY='/nonexistent'\nexec \"$REAL_AGY\" \"$@\"\n")
+		if err := os.MkdirAll(linkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(shimPath, filepath.Join(linkDir, "agy")); err != nil {
+			t.Fatal(err)
+		}
+		realBin := filepath.Join(realDir, "agy")
+		writeExec(t, realBin, "\x7fELF binary")
+		t.Setenv("PATH", strings.Join([]string{linkDir, shimDir, realDir}, string(os.PathListSeparator)))
+		got, err := FindAgyBinary()
+		if err != nil || got != realBin {
+			t.Fatalf("got %q, %v; want %q", got, err, realBin)
+		}
+	})
+
+	t.Run("解析不了的脚本不挡住后面的 agy，都不可用时报它的错误", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		scriptDir := filepath.Join(root, "script")
+		realBin := filepath.Join(root, "real", "agy")
+		writeExec(t, filepath.Join(scriptDir, "agy"), "#!/bin/sh\nexec /opt/agy \"$@\"\n")
+		writeExec(t, realBin, "\x7fELF binary")
+		t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+filepath.Dir(realBin))
+		if got, err := FindAgyBinary(); err != nil || got != realBin {
+			t.Fatalf("got %q, %v; want %q", got, err, realBin)
+		}
+		t.Setenv("PATH", scriptDir)
+		if _, err := FindAgyBinary(); err == nil || !strings.Contains(err.Error(), "里面没有 exec") {
+			t.Fatalf("应报脚本解析错误，得到 %v", err)
+		}
+	})
+
+	t.Run("跳过不可执行文件、坏软链和相对 PATH 项", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonExecDir := filepath.Join(root, "nonexec")
+		brokenDir := filepath.Join(root, "broken")
+		realDir := filepath.Join(root, "real")
+		if err := os.MkdirAll(nonExecDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nonExecDir, "agy"), []byte("\x7fELF not exec"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(brokenDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "does-not-exist"), filepath.Join(brokenDir, "agy")); err != nil {
+			t.Fatal(err)
+		}
+		realBin := filepath.Join(realDir, "agy")
+		writeExec(t, realBin, "\x7fELF binary")
+		t.Setenv("PATH", strings.Join([]string{"", ".", "rel/bin", nonExecDir, brokenDir, realDir}, string(os.PathListSeparator)))
+		got, err := FindAgyBinary()
+		if err != nil || got != realBin {
+			t.Fatalf("got %q, %v; want %q", got, err, realBin)
+		}
+	})
+
+	t.Run("包装脚本支持单引号、双引号内含撇号、跳过间接指向 shim 且拒绝变量展开", func(t *testing.T) {
+		root := agyEnv(t)
+		target := filepath.Join(root, "o'reilly", "agy-real")
+		writeExec(t, target, "\x7fELF binary")
+		writeExec(t, filepath.Join(root, "bin", "agy"), fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", target))
+		got, err := FindAgyBinary()
+		if err != nil || got != target {
+			t.Fatalf("double-quoted apostrophe path: got %q, %v; want %q", got, err, target)
+		}
+		// 单引号目标
+		sqTarget := filepath.Join(root, "single", "agy-real")
+		writeExec(t, sqTarget, "\x7fELF binary")
+		writeExec(t, filepath.Join(root, "bin", "agy"), fmt.Sprintf("#!/bin/sh\nexec '%s' \"$@\"\n", sqTarget))
+		got, err = FindAgyBinary()
+		if err != nil || got != sqTarget {
+			t.Fatalf("single-quoted path: got %q, %v; want %q", got, err, sqTarget)
+		}
+		// 间接指向本工具 shim 的包装脚本也应跳过并继续查找 PATH 后的真二进制
+		shimPath := filepath.Join(root, "shim", "agy")
+		writeExec(t, shimPath, "#!/bin/sh\n# agy-rotate shim\nexec \"$REAL_AGY\" \"$@\"\n")
+		wrapDir := filepath.Join(root, "wrap")
+		realDir := filepath.Join(root, "real")
+		writeExec(t, filepath.Join(wrapDir, "agy"), fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", shimPath))
+		realBin := filepath.Join(realDir, "agy")
+		writeExec(t, realBin, "\x7fELF binary")
+		t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+realDir)
+		got, err = FindAgyBinary()
+		if err != nil || got != realBin {
+			t.Fatalf("wrapper pointing to shim: got %q, %v; want %q", got, err, realBin)
+		}
+		// 仅在后续注释、行尾注释或 echo 字符串中出现 exec 的脚本应忽略这些行并命中真实 exec；支持前置 KEY=VAL 环境变量赋值
+		t.Setenv("PATH", filepath.Join(root, "bin"))
+		writeExec(t, filepath.Join(root, "bin", "agy"), fmt.Sprintf("#!/bin/sh\n# third-party wrapper\n# mentions # agy-rotate shim\n# exec '/old/nonexistent/agy'\nset -e # exec \"/bad/comment/agy\"\necho 'exec \"/bad/string/agy\"'\nFOO=bar BAR=\"a b\" exec %q \"$@\"\n", sqTarget))
+		got, err = FindAgyBinary()
+		if err != nil || got != sqTarget {
+			t.Fatalf("third-party script with env-prefix/commented exec: got %q, %v; want %q", got, err, sqTarget)
+		}
+		// 包装脚本循环引用应返回包含实际路径的明确循环错误
+		loopA := filepath.Join(root, "loopA")
+		loopB := filepath.Join(root, "loopB")
+		writeExec(t, loopA, fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", loopB))
+		writeExec(t, loopB, fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", loopA))
+		writeExec(t, filepath.Join(root, "bin", "agy"), fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", loopA))
+		if _, err := FindAgyBinary(); err == nil || err.Error() != "agy 包装脚本存在循环引用："+loopA {
+			t.Fatalf("包装脚本循环引用应报明确循环错误，得到 %v", err)
+		}
+		// 包装脚本超过嵌套深度上限应报错
+		prev := sqTarget
+		for i := 0; i <= maxWrapperDepth+1; i++ {
+			cur := filepath.Join(root, fmt.Sprintf("depth-%d", i))
+			writeExec(t, cur, fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", prev))
+			prev = cur
+		}
+		writeExec(t, filepath.Join(root, "bin", "agy"), fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", prev))
+		if _, err := FindAgyBinary(); err == nil {
+			t.Fatal("超过嵌套深度上限应报错")
+		}
+		// 包装脚本指向不可执行文件应报错
+		noExecTarget := filepath.Join(root, "no-exec-target")
+		if err := os.WriteFile(noExecTarget, []byte("\x7fELF"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeExec(t, filepath.Join(root, "bin", "agy"), fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", noExecTarget))
+		if _, err := FindAgyBinary(); err == nil {
+			t.Fatal("包装脚本指向不可执行目标应报错")
+		}
+		// 变量展开应拒绝
+		writeExec(t, filepath.Join(root, "bin", "agy"), "#!/bin/sh\nexec \"$REAL_AGY\" \"$@\"\n")
+		if _, err := FindAgyBinary(); err == nil {
+			t.Fatal("带变量展开的 exec 目标应报错")
+		}
+	})
 }

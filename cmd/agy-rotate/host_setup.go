@@ -50,8 +50,8 @@ func cmdSetup(ctx context.Context, args []string) error {
 		secret = os.Getenv("AGY_ROTATE_CLIENT_SECRET")
 		fmt.Println("使用环境变量 AGY_ROTATE_CLIENT_SECRET")
 	default:
-		// 已安装的包装脚本在 PATH 里排在原版 agy 前面，探测时要跳过它。
-		os.Setenv("PATH", pathWithout(os.Getenv("PATH"), shimDir()))
+		// FindAgyBinary 会跳过本工具生成的 shim，保留位于 ~/.local/bin 等目录里的原版 agy，
+		// 也不再改动进程级 PATH。
 		bin, err := googleapi.FindAgyBinary()
 		if err != nil {
 			return fmt.Errorf("找不到 agy，无法探测 client secret（也可以设置环境变量 AGY_ROTATE_CLIENT_SECRET）：%w", err)
@@ -75,12 +75,7 @@ func cmdSetup(ctx context.Context, args []string) error {
 	// 在 access token 过期后统一返回 unauthorized_client。只有缺少一半
 	// profile 时才从当前 agy 补齐。
 	if secret == "" || clientID == "" {
-		if bin, findErr := func() (string, error) {
-			oldPath := os.Getenv("PATH")
-			defer os.Setenv("PATH", oldPath)
-			os.Setenv("PATH", pathWithout(oldPath, shimDir()))
-			return googleapi.FindAgyBinary()
-		}(); findErr == nil {
+		if bin, findErr := googleapi.FindAgyBinary(); findErr == nil {
 			c := googleapi.New("")
 			if profile, profileErr := oauthprofile.Discover(ctx, c.HTTP, c.TokenURL, bin); profileErr == nil {
 				secret, clientID = profile.ClientSecret, profile.ClientID
