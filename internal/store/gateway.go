@@ -156,8 +156,14 @@ func (s *Store) DeleteMachine(ctx context.Context, id string) error {
 }
 
 func (s *Store) TouchMachine(ctx context.Context, id, ip, version string, at time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE machines SET last_seen_at = ?, last_ip = ?, client_version = ? WHERE id = ?`,
-		nanos(at), ip, version, id)
+	ip = strings.TrimSpace(ip)
+	version = strings.TrimSpace(version)
+	res, err := s.db.ExecContext(ctx, `UPDATE machines
+		SET last_seen_at = ?,
+			last_ip = CASE WHEN ? <> '' THEN ? ELSE last_ip END,
+			client_version = CASE WHEN ? <> '' THEN ? ELSE client_version END
+		WHERE id = ?`,
+		nanos(at), ip, ip, version, version, id)
 	if err != nil {
 		return err
 	}

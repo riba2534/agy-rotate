@@ -47,6 +47,48 @@ func TestGatewayRecordsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTouchMachinePreservesMetadataWhenEmpty(t *testing.T) {
+	s := openTest(t)
+	t0 := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)
+	m := sampleMachine("m-touch", "hash-touch")
+	m.CreatedAt, m.LastSeenAt, m.LastIP, m.ClientVersion = t0, t0, "192.0.2.10", "v1.2.3"
+	if err := s.CreateMachine(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+
+	steps := []struct {
+		name    string
+		ip      string
+		version string
+		wantIP  string
+		wantVer string
+	}{
+		{name: "empty preserves both", ip: "", version: "", wantIP: "192.0.2.10", wantVer: "v1.2.3"},
+		{name: "whitespace preserves both", ip: "   ", version: "\t\n", wantIP: "192.0.2.10", wantVer: "v1.2.3"},
+		{name: "ip only preserves version", ip: "198.51.100.20", version: "", wantIP: "198.51.100.20", wantVer: "v1.2.3"},
+		{name: "version only preserves ip", ip: "", version: "v2.0.0", wantIP: "198.51.100.20", wantVer: "v2.0.0"},
+		{name: "non-empty trims and updates both", ip: " 203.0.113.5 ", version: " v2.1.0 ", wantIP: "203.0.113.5", wantVer: "v2.1.0"},
+	}
+	for i, tc := range steps {
+		at := t0.Add(time.Duration(i+1) * time.Minute)
+		if err := s.TouchMachine(ctx, m.ID, tc.ip, tc.version, at); err != nil {
+			t.Fatalf("%s: TouchMachine: %v", tc.name, err)
+		}
+		got, err := s.GetMachine(ctx, m.ID)
+		if err != nil {
+			t.Fatalf("%s: GetMachine: %v", tc.name, err)
+		}
+		if !got.LastSeenAt.Equal(at) || got.LastIP != tc.wantIP || got.ClientVersion != tc.wantVer {
+			t.Fatalf("%s: got seen=%v ip=%q ver=%q, want seen=%v ip=%q ver=%q",
+				tc.name, got.LastSeenAt, got.LastIP, got.ClientVersion, at, tc.wantIP, tc.wantVer)
+		}
+	}
+
+	if err := s.TouchMachine(ctx, "missing", "203.0.113.5", "v2.1.0", t0.Add(time.Hour)); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("不存在的机器 got err=%v, want ErrNotFound", err)
+	}
+}
+
 func sampleMachine(id, hash string) model.Machine {
 	return model.Machine{
 		ID:          id,
