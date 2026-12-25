@@ -89,12 +89,14 @@ async function loadMachines(force = true) {
   let machineErr = null;
   try {
     const [nextMachines, nextSessions] = await Promise.all([
-      api('GET','/api/admin/machines').then((data) => data || [], (err) => { machineErr = err; return []; }),
-      api('GET','/api/admin/sessions').then((data) => data || [], () => []),
+      api('GET','/api/admin/machines').then((data) => data || [], (err) => { machineErr = err; return null; }),
+      api('GET','/api/admin/sessions').then((data) => data || [], () => null),
     ]);
     if (seq !== machinesSeq) return;
     if (machineErr && !String(machineErr.message).includes('HTTP 404')) showNotice(`机器列表读取失败：${machineErr.message}`);
-    machines = nextMachines; sessions = nextSessions;
+    // 读取失败时保留上次的数据，避免一次轮询出错就把计数清成 0。
+    if (nextMachines) machines = nextMachines;
+    if (nextSessions) sessions = nextSessions;
     renderMachines(); renderMetrics();
   } finally {
     if (seq === machinesSeq) loadingMachines = false;

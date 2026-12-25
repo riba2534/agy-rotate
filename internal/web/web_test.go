@@ -753,6 +753,8 @@ func TestMachineTelemetryUIAndOverviewRefresh(t *testing.T) {
 		"const seq = ++machinesSeq;",
 		"if (seq !== machinesSeq) return;",
 		"if (seq === machinesSeq) loadingMachines = false;",
+		"if (nextMachines) machines = nextMachines;",
+		"if (nextSessions) sessions = nextSessions;",
 		"function shouldRefreshMachines() { return authEnabled() && authReady && (activeView === 'overview' || activeView === 'machines'); }",
 		"activeView = valid;",
 		"if(refresh && shouldRefreshMachines()) loadMachines();",
