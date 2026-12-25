@@ -500,3 +500,56 @@ func TestSchedulerDelayedLeaseForFailurePreservesNewBinding(t *testing.T) {
 		t.Fatal("显式 Release 后租约应被清除")
 	}
 }
+
+func TestSchedulerReleaseMachineClearsAllEntriesForMachine(t *testing.T) {
+	base := &fakeRot{pickEmail: "a@example.com"}
+	accounts := &fakeAccounts{}
+	st := &fakeSessionStore{}
+	s, err := New(Config{Base: base, Accounts: accounts, Store: st, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1s1 := WithIdentity(context.Background(), Identity{MachineID: "m1", SessionID: "s1"})
+	m1s2 := WithIdentity(context.Background(), Identity{MachineID: "m1", SessionID: "s2"})
+	m2s1 := WithIdentity(context.Background(), Identity{MachineID: "m2", SessionID: "s1"})
+
+	for _, req := range []struct {
+		ctx   context.Context
+		group model.Group
+	}{
+		{m1s1, model.GroupGemini},
+		{m1s1, model.Group3P},
+		{m1s2, model.GroupGemini},
+		{m2s1, model.GroupGemini},
+	} {
+		if _, err := s.Pick(req.ctx, req.group, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s.ReleaseMachine("")
+	s.ReleaseMachine("m1")
+
+	if st.releases != 0 {
+		t.Fatalf("ReleaseMachine 不应调用 ReleaseGatewaySession，got=%d", st.releases)
+	}
+	s.mu.Lock()
+	remaining := len(s.entries)
+	_, m2Kept := s.entries[key{machine: "m2", session: "s1", group: model.GroupGemini}]
+	s.mu.Unlock()
+	if remaining != 1 || !m2Kept {
+		t.Fatalf("期望仅保留 m2 的 1 条租约，got remaining=%d m2Kept=%v", remaining, m2Kept)
+	}
+
+	base.pickEmail = "b@example.com"
+	// m2 仍复用原租约 a@example.com；m1 需要重新通过 base 选号得到 b@example.com。
+	if l, err := s.Pick(m2s1, model.GroupGemini, nil); err != nil || l.Email != "a@example.com" {
+		t.Fatalf("m2 应继续复用原账号，got=%+v err=%v", l, err)
+	}
+	if l, err := s.Pick(m1s1, model.GroupGemini, nil); err != nil || l.Email != "b@example.com" {
+		t.Fatalf("m1 清理后应重新选号，got=%+v err=%v", l, err)
+	}
+	if accounts.calls != 1 || base.picks != 5 {
+		t.Fatalf("accounts.calls=%d base.picks=%d，期望 1 和 5", accounts.calls, base.picks)
+	}
+}
