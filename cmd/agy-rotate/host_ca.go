@@ -102,7 +102,7 @@ func caUntrust(ctx context.Context) error {
 			return fmt.Errorf("删除 agy-rotate CA %s 失败：%w", h, err)
 		}
 	}
-	fmt.Printf("已删除 %d 张 agy-rotate CA 及其信任设置；终端模式的 agy 不再走代理（ACP 模式不受影响）\n", len(hashes))
+	fmt.Printf("已从登录钥匙串删除 %d 张 agy-rotate CA 及其用户信任设置\n", len(hashes))
 	return refreshShimMode(ctx)
 }
 

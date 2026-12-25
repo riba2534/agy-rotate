@@ -222,3 +222,35 @@ func TestDoctorCustomProxyShimOverridesDefaultEndpoint(t *testing.T) {
 		t.Fatal("PATH 中的 proxy 包装脚本覆盖默认 endpoint 时，doctor 不应跳过 CA 检查")
 	}
 }
+
+func TestRefreshShimModeSkipsRemoteShim(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AGY_ROTATE_PROXY", "127.0.0.1:0")
+	if err := os.MkdirAll(shimDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := deploy.ShimParams{
+		RealAgy:         "/bin/sh",
+		ProxyAddr:       "127.0.0.1:18121",
+		TerminalMode:    "direct",
+		RemoteMode:      true,
+		ClientConfigDir: filepath.Join(home, "client"),
+		AgentBinary:     "/bin/sh",
+	}
+	script, err := deploy.Shim(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimPath := filepath.Join(shimDir(), "agy")
+	if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshShimMode(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readShim(shimPath)
+	if !ok || got != want {
+		t.Fatalf("refreshShimMode 不应覆盖远程包装脚本：got=%+v want=%+v", got, want)
+	}
+}
