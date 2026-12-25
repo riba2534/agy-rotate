@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1153,5 +1155,146 @@ func TestForwardHeaderSanitization(t *testing.T) {
 		if v := got.Get(k); v != want {
 			t.Errorf("请求头 %s=%q, want %q", k, v, want)
 		}
+	}
+}
+
+type countingRotator struct {
+	fakeRotator
+	picks atomic.Int64
+}
+
+func (r *countingRotator) Pick(ctx context.Context, g model.Group, exclude []string) (model.Lease, error) {
+	r.picks.Add(1)
+	return r.fakeRotator.Pick(ctx, g, exclude)
+}
+
+func TestForwardMaxBodyReturns413(t *testing.T) {
+	const maxBody = 64
+	machines := newSyncMachines()
+	token := machinePrefix + "maxbody-token"
+	machines.addMachine(token)
+
+	var (
+		upMu     sync.Mutex
+		upBodies []string
+	)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		upMu.Lock()
+		upBodies = append(upBodies, string(b))
+		upMu.Unlock()
+		_, _ = w.Write(b)
+	}))
+	t.Cleanup(up.Close)
+
+	rot := &countingRotator{}
+	sessions, err := lease.New(lease.Config{Base: rot, Idle: time.Minute, Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(Config{
+		Rotator:       rot,
+		Sessions:      sessions,
+		Machines:      machines,
+		AllowedHosts:  []string{certs.DailyHost},
+		MaxBody:       maxBody,
+		PublicEnabled: true,
+		Log:           slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.proxy = proxy.New(proxy.Config{
+		Rotator:     sessions,
+		Log:         slog.New(slog.DiscardHandler),
+		UpstreamURL: func(string) string { return up.URL },
+	})
+
+	srv, client := startTestServer(t, g.Handler(), 5*time.Second, 5*time.Second, false)
+
+	doForward := func(body io.Reader, chunked bool) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/gateway/v1/forward", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chunked {
+			req.ContentLength = -1
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Agy-Session", "s-maxbody")
+		req.Header.Set("X-Agy-Target-Host", certs.DailyHost)
+		req.Header.Set("X-Agy-Target-Path", "/v1internal:generateContent")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, b
+	}
+
+	overBody := `{"p":"` + strings.Repeat("a", maxBody+1-len(`{"p":""}`)) + `"}`
+	exactBody := `{"p":"` + strings.Repeat("a", maxBody-len(`{"p":""}`)) + `"}`
+	if len(overBody) != maxBody+1 || len(exactBody) != maxBody {
+		t.Fatalf("unexpected fixture lengths: over=%d exact=%d", len(overBody), len(exactBody))
+	}
+
+	// 1. 超过配置 MaxBody（65 字节）应返回 413，不调用 Rotator.Pick，不转发上游，也不误报 64MB。
+	code, respBody := doForward(strings.NewReader(overBody), false)
+	if code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("65-byte body status=%d body=%s, want 413", code, respBody)
+	}
+	var env struct {
+		Error struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Status  string `json:"status"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(respBody, &env); err != nil {
+		t.Fatalf("invalid json error body %q: %v", respBody, err)
+	}
+	if env.Error.Code != http.StatusRequestEntityTooLarge || env.Error.Status != "INVALID_ARGUMENT" {
+		t.Fatalf("unexpected error envelope: %+v", env.Error)
+	}
+	if strings.Contains(env.Error.Message, "64MB") {
+		t.Fatalf("gateway MaxBody=64 不应误报 64MB: %q", env.Error.Message)
+	}
+	if got := rot.picks.Load(); got != 0 {
+		t.Fatalf("超限请求不应调用 Rotator.Pick，实际调用 %d 次", got)
+	}
+	upMu.Lock()
+	if len(upBodies) != 0 {
+		upMu.Unlock()
+		t.Fatalf("超限请求不应到达上游，收到 %d 次", len(upBodies))
+	}
+	upMu.Unlock()
+
+	// 2. 恰好等于配置 MaxBody（64 字节）应正常转发并返回 200。
+	code, respBody = doForward(strings.NewReader(exactBody), false)
+	if code != http.StatusOK || string(respBody) != exactBody {
+		t.Fatalf("64-byte body status=%d body=%q, want 200 %q", code, respBody, exactBody)
+	}
+	if got := rot.picks.Load(); got != 1 {
+		t.Fatalf("合法请求后 Rotator.Pick=%d, want 1", got)
+	}
+	upMu.Lock()
+	if len(upBodies) != 1 || upBodies[0] != exactBody {
+		upMu.Unlock()
+		t.Fatalf("upstream bodies=%v, want [%q]", upBodies, exactBody)
+	}
+	upMu.Unlock()
+
+	// 3. chunked 流式 65 字节同样返回 413 且不再触发 Rotator.Pick。
+	code, respBody = doForward(struct{ io.Reader }{strings.NewReader(overBody)}, true)
+	if code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked 65-byte body status=%d body=%s, want 413", code, respBody)
+	}
+	if got := rot.picks.Load(); got != 1 {
+		t.Fatalf("chunked 超限请求不应调用 Rotator.Pick，实际累计 %d 次", got)
 	}
 }

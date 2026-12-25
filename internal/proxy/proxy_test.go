@@ -1128,3 +1128,237 @@ func TestTruncatedErrorBodyPreservesHTTPStatus(t *testing.T) {
 		}
 	})
 }
+
+func TestForwardRequestBodyLimitsAndErrors(t *testing.T) {
+	type rpcErrEnvelope struct {
+		Error struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Status  string `json:"status"`
+		} `json:"error"`
+	}
+
+	t.Run("MaxBytesReader 超限返回 413 且不选号不转发，恰好等于上限成功", func(t *testing.T) {
+		const limit = 64
+		rot := &fakeRotator{accounts: []string{"a@x"}}
+		var (
+			upMu    sync.Mutex
+			upCalls int
+			upBody  string
+		)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			upMu.Lock()
+			upCalls++
+			upBody = string(b)
+			upMu.Unlock()
+			_, _ = w.Write(b)
+		}))
+		t.Cleanup(up.Close)
+
+		p := New(Config{
+			Rotator:     rot,
+			Log:         slog.New(slog.DiscardHandler),
+			UpstreamURL: func(string) string { return up.URL },
+		})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+			p.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+		t.Cleanup(client.CloseIdleConnections)
+
+		overPayload := `{"p":"` + strings.Repeat("a", limit+1-len(`{"p":""}`)) + `"}`
+		if len(overPayload) != limit+1 {
+			t.Fatalf("len(overPayload)=%d, want %d", len(overPayload), limit+1)
+		}
+		resp, err := client.Post(srv.URL+streamPath, "application/json", strings.NewReader(overPayload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("limit+1 status=%d body=%s, want 413", resp.StatusCode, b)
+		}
+		var env rpcErrEnvelope
+		if err := json.Unmarshal(b, &env); err != nil {
+			t.Fatalf("invalid json error body %q: %v", b, err)
+		}
+		if env.Error.Code != http.StatusRequestEntityTooLarge || env.Error.Status != "INVALID_ARGUMENT" {
+			t.Fatalf("unexpected error envelope: %+v", env.Error)
+		}
+		if strings.Contains(env.Error.Message, "64MB") {
+			t.Fatalf("小上限被拒绝时不应误报 64MB: %q", env.Error.Message)
+		}
+		if !strings.Contains(env.Error.Message, "64 字节") {
+			t.Fatalf("message=%q, want 64 字节 limit", env.Error.Message)
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 0 {
+			t.Fatalf("超限请求不应调用 Rotator.Pick，调用了 %d 次", len(excludes))
+		}
+		upMu.Lock()
+		gotCalls := upCalls
+		upMu.Unlock()
+		if gotCalls != 0 {
+			t.Fatalf("超限请求不应转发到上游，收到 %d 次", gotCalls)
+		}
+
+		exactPayload := `{"p":"` + strings.Repeat("a", limit-len(`{"p":""}`)) + `"}`
+		if len(exactPayload) != limit {
+			t.Fatalf("len(exactPayload)=%d, want %d", len(exactPayload), limit)
+		}
+		resp, err = client.Post(srv.URL+streamPath, "application/json", strings.NewReader(exactPayload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(b) != exactPayload {
+			t.Fatalf("exact limit status=%d body=%q, want 200 %q", resp.StatusCode, b, exactPayload)
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 1 {
+			t.Fatalf("exact limit Pick calls=%d, want 1", len(excludes))
+		}
+		upMu.Lock()
+		gotCalls, gotBody := upCalls, upBody
+		upMu.Unlock()
+		if gotCalls != 1 || gotBody != exactPayload {
+			t.Fatalf("upstream calls=%d body=%q, want 1 %q", gotCalls, gotBody, exactPayload)
+		}
+	})
+
+	t.Run("普通请求体读取错误仍返回 400 且不选号", func(t *testing.T) {
+		rot := &fakeRotator{accounts: []string{"a@x"}}
+		var upCalls int
+		p := New(Config{
+			Rotator: rot,
+			Log:     slog.New(slog.DiscardHandler),
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				upCalls++
+				return nil, errors.New("unexpected upstream call")
+			}),
+		})
+		req := httptest.NewRequest(http.MethodPost, streamPath, &errBodyReader{data: []byte(`{"x":`), err: io.ErrUnexpectedEOF})
+		req.Host = "127.0.0.1:18121"
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d body=%s, want 400", rec.Code, rec.Body.String())
+		}
+		var env rpcErrEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("invalid json %q: %v", rec.Body.String(), err)
+		}
+		if env.Error.Message != "agy-rotate: 读取请求体失败" {
+			t.Fatalf("message=%q, want agy-rotate: 读取请求体失败", env.Error.Message)
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 0 || upCalls != 0 {
+			t.Fatalf("读取错误不应选号或转发: picks=%d upstream=%d", len(excludes), upCalls)
+		}
+	})
+
+	t.Run("畸形 gzip 请求体仍返回 400 且不选号", func(t *testing.T) {
+		rot := &fakeRotator{accounts: []string{"a@x"}}
+		var upCalls int
+		p := New(Config{
+			Rotator: rot,
+			Log:     slog.New(slog.DiscardHandler),
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				upCalls++
+				return nil, errors.New("unexpected upstream call")
+			}),
+		})
+		req := httptest.NewRequest(http.MethodPost, streamPath, bytes.NewReader([]byte{0x1f, 0x8b, 0x08, 0xff, 0x00}))
+		req.Host = "127.0.0.1:18121"
+		req.Header.Set("Content-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d body=%s, want 400", rec.Code, rec.Body.String())
+		}
+		var env rpcErrEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("invalid json %q: %v", rec.Body.String(), err)
+		}
+		if env.Error.Message != "agy-rotate: 读取请求体失败" {
+			t.Fatalf("message=%q, want agy-rotate: 读取请求体失败", env.Error.Message)
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 0 || upCalls != 0 {
+			t.Fatalf("畸形 gzip 不应选号或转发: picks=%d upstream=%d", len(excludes), upCalls)
+		}
+	})
+
+	t.Run("gzip 解压后超过 64MB 仍返回 413 且不选号", func(t *testing.T) {
+		var zbuf bytes.Buffer
+		zw, err := gzip.NewWriterLevel(&zbuf, gzip.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zeros := make([]byte, 1<<20)
+		for range maxRequestBody / len(zeros) {
+			if _, err := zw.Write(zeros); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := zw.Write([]byte{'x'}); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if zbuf.Len() >= maxRequestBody {
+			t.Fatalf("compressed fixture too large: %d", zbuf.Len())
+		}
+
+		rot := &fakeRotator{accounts: []string{"a@x"}}
+		var upCalls int
+		p := New(Config{
+			Rotator: rot,
+			Log:     slog.New(slog.DiscardHandler),
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				upCalls++
+				return nil, errors.New("unexpected upstream call")
+			}),
+		})
+		req := httptest.NewRequest(http.MethodPost, streamPath, bytes.NewReader(zbuf.Bytes()))
+		req.Host = "127.0.0.1:18121"
+		req.Header.Set("Content-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status=%d body=%s, want 413", rec.Code, rec.Body.String())
+		}
+		var env rpcErrEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("invalid json %q: %v", rec.Body.String(), err)
+		}
+		if env.Error.Message != "agy-rotate: 请求体超过 64MB" {
+			t.Fatalf("message=%q, want agy-rotate: 请求体超过 64MB", env.Error.Message)
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 0 || upCalls != 0 {
+			t.Fatalf("解压超限不应选号或转发: picks=%d upstream=%d", len(excludes), upCalls)
+		}
+	})
+
+	t.Run("bodyTooLargeMessage 准确格式化不同单位上限", func(t *testing.T) {
+		cases := []struct {
+			limit int64
+			want  string
+		}{
+			{limit: 0, want: "请求体超过大小限制"},
+			{limit: -1, want: "请求体超过大小限制"},
+			{limit: 64, want: "请求体超过 64 字节"},
+			{limit: 4 << 10, want: "请求体超过 4KB"},
+			{limit: 16 << 20, want: "请求体超过 16MB"},
+			{limit: 64 << 20, want: "请求体超过 64MB"},
+			{limit: (1 << 20) + 1, want: "请求体超过 1048577 字节"},
+		}
+		for _, tc := range cases {
+			if got := bodyTooLargeMessage(tc.limit); got != tc.want {
+				t.Errorf("bodyTooLargeMessage(%d) = %q, want %q", tc.limit, got, tc.want)
+			}
+		}
+	})
+}
