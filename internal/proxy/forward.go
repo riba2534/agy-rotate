@@ -61,6 +61,14 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, host, via string
 		writeError(w, http.StatusRequestEntityTooLarge, "INVALID_ARGUMENT", "agy-rotate: "+err.Error())
 		return
 	case err != nil:
+		if maxErr, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			msg := "请求体超过大小限制"
+			if maxErr != nil {
+				msg = bodyTooLargeMessage(maxErr.Limit)
+			}
+			writeError(w, http.StatusRequestEntityTooLarge, "INVALID_ARGUMENT", "agy-rotate: "+msg)
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "agy-rotate: 读取请求体失败")
 		return
 	}
@@ -87,6 +95,19 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, host, via string
 // "https:.evil.example/x" 这类 opaque 或绝对形式，不能让它们参与拼出上游地址。
 func originForm(r *http.Request) bool {
 	return strings.HasPrefix(r.RequestURI, "/") && r.URL.Opaque == "" && !r.URL.IsAbs() && r.URL.Host == ""
+}
+
+func bodyTooLargeMessage(limit int64) string {
+	switch {
+	case limit <= 0:
+		return "请求体超过大小限制"
+	case limit%(1<<20) == 0:
+		return fmt.Sprintf("请求体超过 %dMB", limit>>20)
+	case limit%(1<<10) == 0:
+		return fmt.Sprintf("请求体超过 %dKB", limit>>10)
+	default:
+		return fmt.Sprintf("请求体超过 %d 字节", limit)
+	}
 }
 
 // readRequestBody 读完整请求体；Content-Encoding 为 gzip 时解压，gzipped 表示已解压。
