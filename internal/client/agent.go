@@ -79,17 +79,21 @@ func (a *Agent) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer ln.Close()
 	// The first line is intentionally machine-readable for the shim.
 	fmt.Printf("AGY_ROTATE_AGENT_LISTEN=%s\n", ln.Addr().String())
-	srv := &http.Server{Handler: a, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute}
-	go func() {
-		<-ctx.Done()
+	return a.serve(ctx, ln)
+}
+
+func (a *Agent) serve(ctx context.Context, ln net.Listener) error {
+	defer ln.Close()
+	srv := &http.Server{Handler: a, BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute}
+	stop := context.AfterFunc(ctx, func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
-	}()
-	err = srv.Serve(ln)
+	})
+	defer stop()
+	err := srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -127,23 +131,33 @@ func (a *Agent) connect(w http.ResponseWriter, r *http.Request) {
 	hsCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	err = tc.HandshakeContext(hsCtx)
 	cancel()
-	if err != nil {
-		conn.Close()
+	if err != nil || r.Context().Err() != nil {
+		_ = conn.Close()
 		return
 	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { a.forward(w, req, host) }), ReadHeaderTimeout: time.Minute, IdleTimeout: 5 * time.Minute}
+	srv := &http.Server{
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { a.forward(w, req, host) }),
+		BaseContext:       func(net.Listener) context.Context { return r.Context() },
+		ReadHeaderTimeout: time.Minute,
+		IdleTimeout:       5 * time.Minute,
+	}
 	listener := newSingleConnListener(tc)
-	finished := make(chan struct{})
-	go func() {
-		select {
-		case <-r.Context().Done():
-			_ = tc.Close()
-			listener.Close()
-		case <-finished:
+	stop := context.AfterFunc(r.Context(), func() {
+		_ = conn.Close()
+		_ = tc.Close()
+		_ = listener.Close()
+		_ = srv.Close()
+	})
+	defer func() {
+		stop()
+		if r.Context().Err() != nil {
+			_ = conn.Close()
 		}
+		_ = tc.Close()
+		_ = listener.Close()
+		_ = srv.Close()
 	}()
 	_ = srv.Serve(listener)
-	close(finished)
 }
 
 func containsHost(host string) bool {
@@ -167,9 +181,18 @@ func (a *Agent) tunnel(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadGateway, "tunnel failed")
 		return
 	}
+	defer up.Close()
 	conn := hijack(w)
 	if conn == nil {
-		up.Close()
+		return
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(r.Context(), func() {
+		_ = conn.Close()
+		_ = up.Close()
+	})
+	defer stop()
+	if r.Context().Err() != nil {
 		return
 	}
 	pipe(conn, up)
@@ -192,10 +215,21 @@ func (a *Agent) relayTunnel(w http.ResponseWriter, r *http.Request, host string)
 	if conn == nil {
 		return
 	}
+
+	reqCtx, reqCancel := context.WithCancel(r.Context())
 	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, a.server.ResolveReference(&url.URL{Path: "/gateway/v1/tunnel"}).String(), pr)
+	closeAll := sync.OnceFunc(func() {
+		_ = conn.Close()
+		_ = pr.Close()
+		_ = pw.CloseWithError(io.ErrClosedPipe)
+	})
+	stopClose := context.AfterFunc(reqCtx, closeAll)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, a.server.ResolveReference(&url.URL{Path: "/gateway/v1/tunnel"}).String(), pr)
 	if err != nil {
-		conn.Close()
+		stopClose()
+		reqCancel()
+		closeAll()
 		return
 	}
 	req.ContentLength = -1
@@ -204,33 +238,45 @@ func (a *Agent) relayTunnel(w http.ResponseWriter, r *http.Request, host string)
 	req.Header.Set("X-Agy-Session", a.cfg.Session)
 	req.Header.Set("X-Agy-Tunnel-Addr", net.JoinHostPort(host, "443"))
 
-	response := make(chan struct {
-		resp *http.Response
-		err  error
-	}, 1)
+	uploadDone := make(chan struct{})
 	go func() {
-		resp, err := a.http.Do(req)
-		response <- struct {
-			resp *http.Response
-			err  error
-		}{resp, err}
+		defer close(uploadDone)
+		buf := make([]byte, 32<<10)
+		for {
+			n, rerr := conn.Read(buf)
+			if n > 0 {
+				if _, werr := pw.Write(buf[:n]); werr != nil {
+					_ = pw.CloseWithError(werr)
+					return
+				}
+			}
+			if rerr == io.EOF {
+				// 保留 TCP 半关闭：只向上游发送干净 EOF，不取消请求，等待上游尾包发送完毕。
+				_ = pw.CloseWithError(nil)
+				return
+			}
+			if rerr != nil {
+				_ = pw.CloseWithError(rerr)
+				reqCancel()
+				return
+			}
+		}
 	}()
-	go func() {
-		_, copyErr := io.Copy(pw, conn)
-		_ = pw.CloseWithError(copyErr)
+	defer func() {
+		stopClose()
+		reqCancel()
+		closeAll()
+		<-uploadDone
 	}()
 
-	result := <-response
-	if result.err != nil || result.resp == nil || result.resp.StatusCode != http.StatusOK {
-		if result.resp != nil {
-			_ = result.resp.Body.Close()
-		}
-		conn.Close()
+	resp, err := a.http.Do(req)
+	if err != nil {
 		return
 	}
-	_, _ = io.Copy(conn, result.resp.Body)
-	_ = result.resp.Body.Close()
-	conn.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		_, _ = io.Copy(conn, resp.Body)
+	}
 }
 
 func (a *Agent) forward(w http.ResponseWriter, r *http.Request, host string) {
@@ -353,6 +399,11 @@ func newSingleConnListener(conn net.Conn) *singleConnListener {
 }
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.done:
+		return nil, net.ErrClosed
+	default:
+	}
 	if l.used {
 		<-l.done
 		return nil, net.ErrClosed
