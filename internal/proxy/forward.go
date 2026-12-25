@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -117,6 +118,7 @@ func gunzip(b []byte, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer zr.Close()
 	return io.ReadAll(io.LimitReader(zr, limit+1))
 }
 
@@ -150,7 +152,7 @@ func (c *call) run(w http.ResponseWriter) {
 		resp, err := c.do(ctx, lease, try)
 		var f *failure
 		if err == nil && (resp.StatusCode < 200 || resp.StatusCode > 299) {
-			f, err = readFailure(resp)
+			f = readFailure(resp)
 		}
 		a.Duration = time.Since(start)
 
@@ -187,6 +189,14 @@ func (c *call) run(w http.ResponseWriter) {
 			return
 		}
 
+		if f.readErr != nil {
+			if ctx.Err() != nil { // 读取错误体期间下游已断开，不算账号的失败
+				a.Err = "下游已断开"
+				c.logAttempt(a)
+				return
+			}
+			a.Err = f.readErr.Error()
+		}
 		a.Body = f.decoded()
 		c.logAttempt(a)
 		switchAccount := c.report(ctx, a)
@@ -317,38 +327,131 @@ func stream(w http.ResponseWriter, resp *http.Response) error {
 	}
 }
 
-// failure 是一次读完的非 2xx 上游响应，可以原样写回下游。
+// failure 是一次非 2xx 上游响应；读取响应体中断或超限时仍保留已收到的状态码和响应头。
 type failure struct {
-	status int
-	header http.Header
-	raw    []byte // 上游原始响应体（可能仍是 gzip）
+	status    int
+	header    http.Header
+	raw       []byte // 上游原始响应体（可能仍是 gzip）
+	readErr   error  // 读取错误响应体时遇到的 I/O 错误
+	truncated bool   // 响应体超过 maxErrorBody 被截断
 }
 
-func readFailure(resp *http.Response) (*failure, error) {
+func readFailure(resp *http.Response) *failure {
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
+	truncated := len(raw) > maxErrorBody
+	if truncated {
+		raw = raw[:maxErrorBody]
+	}
+	return &failure{
+		status:    resp.StatusCode,
+		header:    resp.Header,
+		raw:       raw,
+		readErr:   err,
+		truncated: truncated,
+	}
+}
+
+func isCorruptGzipErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var corrupt flate.CorruptInputError
+	return errors.Is(err, gzip.ErrChecksum) || errors.Is(err, gzip.ErrHeader) || errors.As(err, &corrupt)
+}
+
+// gunzipPrefix 解压 gzip 错误体：保留前 prefixLimit 字节供分类，并在 verifyBudget 预算内
+// 排空剩余流至真实 EOF，确保完整校验 gzip CRC32/ISIZE（防 >64KiB CRC 损坏漏检和 zip bomb）。
+func gunzipPrefix(b []byte, prefixLimit, verifyBudget int64) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
-	return &failure{status: resp.StatusCode, header: resp.Header, raw: raw}, nil
+	defer zr.Close()
+	prefix, err := io.ReadAll(io.LimitReader(zr, prefixLimit))
+	if err != nil {
+		return prefix, err
+	}
+	rem := max(verifyBudget-int64(len(prefix)), 0)
+	n, derr := io.Copy(io.Discard, io.LimitReader(zr, rem+1))
+	if n > rem {
+		return nil, errors.New("gzip 解压体积超过校验上限")
+	}
+	if derr != nil {
+		return prefix, derr
+	}
+	return prefix, nil
 }
 
 // decoded 返回解压后的响应体，最多 64KB，供账号池判断。
+// 仅对正常流或明确的截断（io.ErrUnexpectedEOF）保留解压前缀；
+// 遇到 gzip 校验失败（ErrChecksum）、头损坏（ErrHeader）或 deflate 数据损坏时返回 nil，避免损坏数据参与账号分类。
 func (f *failure) decoded() []byte {
+	if isCorruptGzipErr(f.readErr) {
+		return nil
+	}
 	b := f.raw
 	if strings.EqualFold(f.header.Get("Content-Encoding"), "gzip") {
-		if d, err := gunzip(b, maxReportBody); err == nil {
+		d, err := gunzipPrefix(b, maxReportBody, maxErrorBody)
+		switch {
+		case err == nil:
 			b = d
+		case errors.Is(err, io.ErrUnexpectedEOF) && len(d) > 0:
+			b = d
+		default:
+			return nil
 		}
 	}
 	return b[:min(len(b), maxReportBody)]
 }
 
+var entityHeaders = []string{
+	"Content-Encoding", "Content-Length", "Content-Type", "Content-Language",
+	"Content-Range", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest",
+	"ETag", "Last-Modified", "Accept-Ranges",
+}
+
 func (f *failure) writeTo(w http.ResponseWriter) {
+	if f.readErr != nil || f.truncated {
+		copyHeader(w.Header(), f.header)
+		for _, k := range entityHeaders {
+			w.Header().Del(k)
+		}
+		msg := fmt.Sprintf("agy-rotate: 上游返回 HTTP %d，但错误响应体读取不完整", f.status)
+		if f.truncated {
+			msg = fmt.Sprintf("agy-rotate: 上游返回 HTTP %d，错误响应体超过大小上限", f.status)
+		}
+		writeError(w, f.status, rpcStatusForHTTP(f.status), msg)
+		return
+	}
 	copyHeader(w.Header(), f.header)
-	w.Header().Del("Content-Length") // 超过缓冲上限时 raw 被截断，由 net/http 重新计算
+	w.Header().Del("Content-Length")
 	w.WriteHeader(f.status)
 	w.Write(f.raw)
+}
+
+func rpcStatusForHTTP(code int) string {
+	switch code {
+	case http.StatusBadRequest:
+		return "INVALID_ARGUMENT"
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "PERMISSION_DENIED"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusTooManyRequests:
+		return "RESOURCE_EXHAUSTED"
+	case http.StatusServiceUnavailable:
+		return "UNAVAILABLE"
+	case http.StatusGatewayTimeout:
+		return "DEADLINE_EXCEEDED"
+	default:
+		if code >= 500 {
+			return "INTERNAL"
+		}
+		return "UNKNOWN"
+	}
 }
 
 var hopHeaders = []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"}
