@@ -715,3 +715,54 @@ func TestIndexAuthEnabledFlag(t *testing.T) {
 		}
 	}
 }
+
+// TestMachineTelemetryUIAndOverviewRefresh 检查机器列表与 model.Machine JSON 字段名一致，
+// 且概览页/机器页在定时轮询、切回标签页与视图切换时会按认证开关刷新机器和会话指标。
+func TestMachineTelemetryUIAndOverviewRefresh(t *testing.T) {
+	raw, err := json.Marshal(model.Machine{
+		ID:            "m1",
+		Name:          "studio",
+		Enabled:       true,
+		LastSeenAt:    time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC),
+		LastIP:        "203.0.113.7",
+		ClientVersion: "v1.2.3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var encoded map[string]any
+	if err := json.Unmarshal(raw, &encoded); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"lastSeenAt", "clientVersion", "lastIp"} {
+		if _, ok := encoded[key]; !ok {
+			t.Fatalf("model.Machine JSON 缺少字段 %q：%s", key, string(raw))
+		}
+	}
+
+	js, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(js)
+	for _, want := range []string{
+		"machine.last_seen_at || machine.lastSeenAt",
+		"machine.client_version || machine.clientVersion || '—'",
+		"machine.lastIp || machine.last_ip || machine.lastIP || '—'",
+		"if (!force && loadingMachines) return;",
+		"const seq = ++machinesSeq;",
+		"if (seq !== machinesSeq) return;",
+		"if (seq === machinesSeq) loadingMachines = false;",
+		"function shouldRefreshMachines() { return authEnabled() && authReady && (activeView === 'overview' || activeView === 'machines'); }",
+		"activeView = valid;",
+		"if(refresh && shouldRefreshMachines()) loadMachines();",
+		"openView(initial || 'overview', false);",
+		"if(await ensureAuth()){authReady=true;await Promise.all([loadState(),loadMachines()]);}",
+		"if(shouldRefreshMachines())loadMachines(false);",
+		"setInterval(refresh,POLL_MS); document.addEventListener('visibilitychange',refresh);",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("app.js 缺少 %q", want)
+		}
+	}
+}

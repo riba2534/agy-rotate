@@ -12,6 +12,10 @@ let machines = [];
 let sessions = [];
 let clockSkew = 0;
 let loading = false;
+let loadingMachines = false;
+let activeView = 'overview';
+let authReady = false;
+let machinesSeq = 0;
 let loginTimer = 0;
 const busy = new Set();
 
@@ -77,11 +81,24 @@ async function loadState() {
     state = result; clockSkew = parseTime(result.now) - Date.now() || 0; setConnection(true); renderAll();
   } catch (err) { setConnection(false, err.message); showNotice(`暂时无法读取网关状态：${err.message}`); } finally { loading = false; }
 }
-async function loadMachines() {
+async function loadMachines(force = true) {
   if (!authEnabled()) { machines = []; sessions = []; renderMachines(); renderMetrics(); return; }
-  try { machines = await api('GET','/api/admin/machines') || []; } catch (err) { machines = []; if (!String(err.message).includes('HTTP 404')) showNotice(`机器列表读取失败：${err.message}`); }
-  try { sessions = await api('GET','/api/admin/sessions') || []; } catch (_) { sessions = []; }
-  renderMachines(); renderMetrics();
+  if (!force && loadingMachines) return;
+  loadingMachines = true;
+  const seq = ++machinesSeq;
+  let machineErr = null;
+  try {
+    const [nextMachines, nextSessions] = await Promise.all([
+      api('GET','/api/admin/machines').then((data) => data || [], (err) => { machineErr = err; return []; }),
+      api('GET','/api/admin/sessions').then((data) => data || [], () => []),
+    ]);
+    if (seq !== machinesSeq) return;
+    if (machineErr && !String(machineErr.message).includes('HTTP 404')) showNotice(`机器列表读取失败：${machineErr.message}`);
+    machines = nextMachines; sessions = nextSessions;
+    renderMachines(); renderMetrics();
+  } finally {
+    if (seq === machinesSeq) loadingMachines = false;
+  }
 }
 
 function renderAll() { renderMetrics(); renderCurrent(); renderAccounts(); renderEvents(); renderSettings(); }
@@ -155,14 +172,15 @@ function renderEvents() {
 }
 function eventRow(event) { const kind = EVENTS[event.kind] || event.kind || '事件'; return el('li',{class:'event-item'},el('time',{class:'event-time',datetime:event.time,title:event.time || ''},ago(event.time)),el('span',{class:`badge event-${event.kind || 'other'}`},kind),el('span',{class:'event-detail'},event.detail || '—'),el('span',{class:'muted small event-meta'},[event.group ? groupName(event.group) : '',event.email || ''].filter(Boolean).join(' · '))); }
 function renderMachines() {
-  const list = $('machines'); if (!list) return; list.replaceChildren(...machines.map((machine) => el('tr',null,el('td',{class:'primary-cell'},el('strong',null,machine.name || machine.id),el('span',{class:'muted mono small'},machine.id)),el('td',null,el('span',{class:`badge ${machine.enabled ? 'ok' : 'neutral'}`},machine.enabled ? '已启用' : '已禁用')),el('td',{class:'numeric muted'},ago(machine.last_seen_at || machine.lastSeenAt)),el('td',{class:'mono small'},machine.client_version || machine.clientVersion || '—'),el('td',{class:'mono small'},machine.last_ip || machine.lastIP || '—'),el('td',null,el('div',{class:'row-actions'},el('button',{class:'button tiny ghost',type:'button',onclick:()=>toggleMachine(machine)},machine.enabled ? '禁用' : '启用'),el('button',{class:'button tiny danger',type:'button',onclick:()=>deleteMachine(machine)},'删除')))))); $('machines-empty').hidden = machines.length > 0; }
+  const list = $('machines'); if (!list) return; list.replaceChildren(...machines.map((machine) => el('tr',null,el('td',{class:'primary-cell'},el('strong',null,machine.name || machine.id),el('span',{class:'muted mono small'},machine.id)),el('td',null,el('span',{class:`badge ${machine.enabled ? 'ok' : 'neutral'}`},machine.enabled ? '已启用' : '已禁用')),el('td',{class:'numeric muted'},ago(machine.last_seen_at || machine.lastSeenAt)),el('td',{class:'mono small'},machine.client_version || machine.clientVersion || '—'),el('td',{class:'mono small'},machine.lastIp || machine.last_ip || machine.lastIP || '—'),el('td',null,el('div',{class:'row-actions'},el('button',{class:'button tiny ghost',type:'button',onclick:()=>toggleMachine(machine)},machine.enabled ? '禁用' : '启用'),el('button',{class:'button tiny danger',type:'button',onclick:()=>deleteMachine(machine)},'删除')))))); $('machines-empty').hidden = machines.length > 0; }
 async function toggleMachine(machine) { try { await api('POST',`/api/admin/machines/${encodeURIComponent(machine.id)}/enabled`,{enabled:!machine.enabled}); toast('机器状态已更新'); await loadMachines(); } catch(err) { toast(`更新机器失败：${err.message}`,true); } }
 async function deleteMachine(machine) { if(!window.confirm(`删除机器 ${machine.name || machine.id}？`)) return; try { await api('DELETE',`/api/admin/machines/${encodeURIComponent(machine.id)}`); toast('机器已删除'); await loadMachines(); } catch(err) { toast(`删除机器失败：${err.message}`,true); } }
 function renderSettings() { if (!state) return; const input = $('threshold'); if (document.activeElement !== input) input.value = String(Math.round((state.threshold || 0)*100)); }
 
 function showNotice(message) { const box = $('alert'); box.textContent = message; box.hidden = !message; }
 function toast(message,error=false) { const box = $('toast'); box.textContent = message; box.className = `toast ${error ? 'bad' : 'good'}`; box.hidden = false; $('live').textContent = message; clearTimeout(toast.timer); toast.timer = setTimeout(()=>{box.hidden=true;},error?8000:3500); }
-function openView(view) { const valid = ['overview','accounts','machines','events','settings'].includes(view) ? view : 'overview'; document.querySelectorAll('[data-view-panel]').forEach((panel)=>{ const active=panel.dataset.viewPanel===valid; panel.hidden=!active; panel.classList.toggle('active',active); }); document.querySelectorAll('[data-view]').forEach((button)=>button.classList.toggle('active',button.dataset.view===valid)); $('view-title').textContent = ({overview:'总览',accounts:'账号池',machines:'接入机器',events:'事件日志',settings:'设置与文档'})[valid]; history.replaceState(null,'',`#${valid}`); if(valid==='machines') loadMachines(); }
+function shouldRefreshMachines() { return authEnabled() && authReady && (activeView === 'overview' || activeView === 'machines'); }
+function openView(view, refresh = true) { const valid = ['overview','accounts','machines','events','settings'].includes(view) ? view : 'overview'; activeView = valid; document.querySelectorAll('[data-view-panel]').forEach((panel)=>{ const active=panel.dataset.viewPanel===valid; panel.hidden=!active; panel.classList.toggle('active',active); }); document.querySelectorAll('[data-view]').forEach((button)=>button.classList.toggle('active',button.dataset.view===valid)); $('view-title').textContent = ({overview:'总览',accounts:'账号池',machines:'接入机器',events:'事件日志',settings:'设置与文档'})[valid]; history.replaceState(null,'',`#${valid}`); if(refresh && shouldRefreshMachines()) loadMachines(); }
 
 async function refreshAll(event) { const button = event.currentTarget; button.disabled=true; try { await api('POST','/api/refresh-all'); toast('已开始刷新全部额度'); } catch(err) { toast(`刷新失败：${err.message}`,true); } finally { button.disabled=false; loadState(); } }
 async function saveThreshold(event) { event.preventDefault(); const value=Number($('threshold').value); if(!Number.isFinite(value)||value<0||value>90){toast('换号阈值必须在 0 到 90 之间',true);return;} try { await api('POST','/api/settings',{threshold:value/100}); toast('换号阈值已保存'); await loadState(); } catch(err) { toast(`保存失败：${err.message}`,true); } }
@@ -178,6 +196,8 @@ async function logout(){try{await api('POST','/api/auth/logout');location.href='
 document.addEventListener('DOMContentLoaded',async()=>{
   initTheme(); document.querySelectorAll('[data-view]').forEach((button)=>button.addEventListener('click',()=>openView(button.dataset.view))); document.querySelectorAll('[data-view-link]').forEach((link)=>link.addEventListener('click',()=>openView(link.dataset.viewLink)));
   $('btn-theme').addEventListener('click',()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark')); $('btn-logout').addEventListener('click',logout); $('btn-refresh-all').addEventListener('click',refreshAll); $('btn-add').addEventListener('click',()=>{$('add-form').reset();$('add-result').hidden=true;$('add-dialog').showModal();}); $('add-close').addEventListener('click',()=>$('add-dialog').close()); $('add-cancel').addEventListener('click',()=>$('add-dialog').close()); $('add-dialog').addEventListener('close',stopLoginPoll); $('add-form').addEventListener('submit',startLogin); $('threshold-form').addEventListener('submit',saveThreshold); $('account-search').addEventListener('input',renderAccounts); $('account-filter').addEventListener('change',renderAccounts); $('event-search').addEventListener('input',renderEvents); $('unusable-toggle').addEventListener('click', toggleUnusable); $('btn-bootstrap').addEventListener('click',createBootstrap);
-  const initial=location.hash.slice(1); openView(initial || 'overview'); if(await ensureAuth()){await Promise.all([loadState(),loadMachines()]);}
-  setInterval(()=>{if(!document.hidden){loadState();if(location.hash==='#machines')loadMachines();}},POLL_MS); document.addEventListener('visibilitychange',()=>{if(!document.hidden)loadState();});
+  const initial=location.hash.slice(1); openView(initial || 'overview', false);
+  if(await ensureAuth()){authReady=true;await Promise.all([loadState(),loadMachines()]);}
+  const refresh=async()=>{if(document.hidden)return;if(!authReady){if(!await ensureAuth())return;authReady=true;}loadState();if(shouldRefreshMachines())loadMachines(false);};
+  setInterval(refresh,POLL_MS); document.addEventListener('visibilitychange',refresh);
 });
