@@ -117,7 +117,8 @@ func TestServiceURLsUseDeploymentEnvWhenShellIsUnset(t *testing.T) {
 	if err := os.WriteFile(path, []byte("AGY_ROTATE_PUBLIC_URL=https://gateway.example.test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(dir+"/compose.yaml", []byte("      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:18131\n"), 0o600); err != nil {
+	compose := "      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:18220\n      AGY_ROTATE_WEB_LISTEN: 0.0.0.0:18220\n      AGY_ROTATE_PROXY_LISTEN: 0.0.0.0:18131\n"
+	if err := os.WriteFile(dir+"/compose.yaml", []byte(compose), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := serverURL(); got != "https://gateway.example.test" {
@@ -125,6 +126,116 @@ func TestServiceURLsUseDeploymentEnvWhenShellIsUnset(t *testing.T) {
 	}
 	if got := proxyAddr(); got != "127.0.0.1:18131" {
 		t.Fatalf("proxyAddr() = %q", got)
+	}
+}
+
+func TestServerURLDiscoversCustomWebPortFromCompose(t *testing.T) {
+	t.Run("本地自定义端口由 deploy.Compose 生成", func(t *testing.T) {
+		t.Setenv("AGY_ROTATE_SERVER", "")
+		t.Setenv("AGY_ROTATE_PROXY", "")
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		dir := filepath.Join(home, ".config", "agy-rotate-docker")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("AGY_ROTATE_REMOTE_ENABLED=false\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		compose, err := deploy.Compose(deploy.ComposeParams{
+			Image:     "agy-rotate:local",
+			WebPort:   18220,
+			ProxyPort: 18221,
+			TZ:        "Asia/Singapore",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(compose), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := serverURL(); got != "http://127.0.0.1:18220" {
+			t.Fatalf("serverURL() = %q, want http://127.0.0.1:18220", got)
+		}
+		if got := proxyAddr(); got != "127.0.0.1:18221" {
+			t.Fatalf("proxyAddr() = %q, want 127.0.0.1:18221", got)
+		}
+	})
+
+	cases := []struct {
+		name      string
+		compose   string
+		wantURL   string
+		wantProxy string
+	}{
+		{
+			name:      "无 compose 时用默认端口",
+			wantURL:   "http://127.0.0.1:18120",
+			wantProxy: "127.0.0.1:18121",
+		},
+		{
+			name:      "去掉引号和行内注释，跳过注释行",
+			compose:   "      # AGY_ROTATE_PUBLIC_URL: https://commented.invalid\r\n      AGY_ROTATE_PUBLIC_URL: \"https://gw.example.test/\" # prod\r\n      AGY_ROTATE_PROXY_LISTEN: '0.0.0.0:18221' # proxy\r\n",
+			wantURL:   "https://gw.example.test",
+			wantProxy: "127.0.0.1:18221",
+		},
+		{
+			name:      "未展开的变量用默认端口",
+			compose:   "      AGY_ROTATE_PUBLIC_URL: ${AGY_ROTATE_PUBLIC_URL}\n      AGY_ROTATE_PROXY_LISTEN: ${AGY_ROTATE_PROXY_LISTEN}\n",
+			wantURL:   "http://127.0.0.1:18120",
+			wantProxy: "127.0.0.1:18121",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGY_ROTATE_SERVER", "")
+			t.Setenv("AGY_ROTATE_PROXY", "")
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			if tc.compose != "" {
+				dir := filepath.Join(home, ".config", "agy-rotate-docker")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(tc.compose), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := serverURL(); got != tc.wantURL {
+				t.Fatalf("serverURL() = %q, want %q", got, tc.wantURL)
+			}
+			if got := proxyAddr(); got != tc.wantProxy {
+				t.Fatalf("proxyAddr() = %q, want %q", got, tc.wantProxy)
+			}
+		})
+	}
+
+	t.Run("显式 AGY_ROTATE_SERVER 始终最高优先", func(t *testing.T) {
+		t.Setenv("AGY_ROTATE_SERVER", "http://127.0.0.1:19999/")
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		dir := filepath.Join(home, ".config", "agy-rotate-docker")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("      AGY_ROTATE_PUBLIC_URL: http://127.0.0.1:18220\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := serverURL(); got != "http://127.0.0.1:19999" {
+			t.Fatalf("serverURL() = %q, want http://127.0.0.1:19999", got)
+		}
+	})
+}
+
+func TestInvalidServiceAddressReturnsError(t *testing.T) {
+	t.Setenv("AGY_ROTATE_SERVER", "http://127.0.0.1:${PORT}")
+	t.Setenv("AGY_ROTATE_PROXY", "127.0.0.1:${PORT}")
+	if _, err := fetchCAPEM(t.Context()); err == nil {
+		t.Error("地址非法时 fetchCAPEM 应返回错误")
+	}
+	if err := probeProxyHealth(t.Context()); err == nil {
+		t.Error("地址非法时 probeProxyHealth 应返回错误")
 	}
 }
 

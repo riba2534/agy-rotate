@@ -25,6 +25,9 @@ func serverURL() string {
 	if value := deploymentEnvValue("AGY_ROTATE_PUBLIC_URL"); value != "" {
 		return strings.TrimRight(value, "/")
 	}
+	if value := deploymentComposeValue("AGY_ROTATE_PUBLIC_URL"); strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
+		return strings.TrimRight(value, "/")
+	}
 	return fmt.Sprintf("http://127.0.0.1:%d", defaultWebPort)
 }
 
@@ -50,20 +53,24 @@ func deploymentEnvValue(key string) string {
 }
 
 func deploymentProxyAddr() string {
-	path := filepath.Join(homeDir(), ".config", "agy-rotate-docker", "compose.yaml")
-	raw, err := os.ReadFile(path)
+	_, port, err := net.SplitHostPort(deploymentComposeValue("AGY_ROTATE_PROXY_LISTEN"))
+	if err != nil || port == "" {
+		return ""
+	}
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// deploymentComposeValue 从 compose.yaml 读取一个环境变量，只认 setup 模板写出的 `KEY: value` 形式。
+func deploymentComposeValue(key string) string {
+	raw, err := os.ReadFile(filepath.Join(homeDir(), ".config", "agy-rotate-docker", "compose.yaml"))
 	if err != nil {
 		return ""
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
-		if !ok || key != "AGY_ROTATE_PROXY_LISTEN" {
-			continue
-		}
-		value = strings.Trim(strings.TrimSpace(value), "\"'")
-		_, port, err := net.SplitHostPort(value)
-		if err == nil && port != "" {
-			return net.JoinHostPort("127.0.0.1", port)
+	for line := range strings.Lines(string(raw)) {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if ok && k == key {
+			v, _, _ = strings.Cut(v, " #")
+			return strings.Trim(strings.TrimSpace(v), "\"'")
 		}
 	}
 	return ""
