@@ -116,11 +116,11 @@ func installShim(ctx context.Context, path, real string, force, endpoint bool) e
 	return nil
 }
 
-// refreshShimMode 在 CA 信任状态变化后重写已安装的包装脚本。
+// refreshShimMode 在 CA 信任状态变化后重写已安装的本机包装脚本。
 func refreshShimMode(ctx context.Context) error {
 	path := filepath.Join(shimDir(), "agy")
 	sp, ok := readShim(path)
-	if !ok || sp.RealAgy == "" || sp.TerminalMode == deploy.TerminalModeEndpoint {
+	if !ok || sp.RealAgy == "" || sp.RemoteMode || sp.TerminalMode == deploy.TerminalModeEndpoint {
 		return nil
 	}
 	return installShim(ctx, path, sp.RealAgy, false, false)

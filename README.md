@@ -121,7 +121,7 @@ agy acp
 
 默认情况下，ACP 模式通过 `--cloud_code_endpoint` 接入代理，终端模式在信任 CA 后通过 `HTTPS_PROXY` 接入代理。
 
-可选的 `agy-rotate shim install --endpoint` 适用于支持 `CLOUD_CODE_URL` 的 `agy`。终端通过该变量访问本机 HTTP 端点，无需信任本地 CA，ACP 行为不变。请使用回环地址。运行 `ca trust` 或 `ca untrust` 不会切换此模式。
+可选的 `agy-rotate shim install --endpoint` 适用于支持 `CLOUD_CODE_URL` 的 `agy`。终端通过该变量访问本机 HTTP 端点，无需信任本地 CA，ACP 行为不变。请使用回环地址。运行 `ca trust` 或 `ca untrust` 不会切换此模式。切换到 `--endpoint` 后，之前加入系统信任的 CA 不会自动删除，清理步骤见[配置说明](docs/configuration.md#可选的终端-endpoint)。
 
 本机服务不可用时，shim 会回退到原版 `agy`。临时绕过代理：
 
@@ -171,7 +171,7 @@ printf '%s' '<bootstrap-token>' | agy-rotate client install \
 
 安装命令会写入 `~/.config/agy-rotate-client/`，并生成本地 `agy` shim。以后直接运行 `agy` 即可。
 
-远程安装也可加 `--endpoint`，跳过本地 CA 生成、证书包组装和系统信任。终端通过 `CLOUD_CODE_URL` 访问本地 agent。该模式只设置 Cloud Code 端点，若登录等操作需要经中心访问 `www.googleapis.com`，请保留默认安装方式。
+远程安装也可加 `--endpoint`，跳过本地 CA 生成、证书包组装和系统信任。终端通过 `CLOUD_CODE_URL` 访问本地 agent。该模式只设置 Cloud Code 端点，若登录等操作需要经中心访问 `www.googleapis.com`，请保留默认安装方式。切换到 `--endpoint` 后，之前加入系统信任的 CA 不会自动删除，清理步骤见[配置说明](docs/configuration.md#可选的终端-endpoint)。
 
 查看中心状态：
 
