@@ -273,12 +273,7 @@ func (a *Agent) relayTunnel(w http.ResponseWriter, r *http.Request, host string)
 	if err != nil {
 		return
 	}
-	closeBody := sync.OnceFunc(func() { _ = resp.Body.Close() })
-	stopBody := context.AfterFunc(reqCtx, closeBody)
-	defer func() {
-		stopBody()
-		closeBody()
-	}()
+	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
 		_, _ = io.Copy(conn, resp.Body)
 	}
@@ -313,12 +308,7 @@ func (a *Agent) forward(w http.ResponseWriter, r *http.Request, host string) {
 		writeAgentError(w, http.StatusBadGateway, "gateway request failed")
 		return
 	}
-	closeBody := sync.OnceFunc(func() { _ = resp.Body.Close() })
-	stopBody := context.AfterFunc(r.Context(), closeBody)
-	defer func() {
-		stopBody()
-		closeBody()
-	}()
+	defer resp.Body.Close()
 	if err := streamResponse(w, resp); err != nil {
 		// 已经开始写响应，只能中止连接，避免下游把截断的流当成完整响应。
 		panic(http.ErrAbortHandler)
