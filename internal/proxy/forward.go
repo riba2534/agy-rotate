@@ -147,18 +147,51 @@ func gunzip(b []byte, limit int64) ([]byte, error) {
 func (c *call) run(w http.ResponseWriter) {
 	ctx := c.r.Context()
 	var (
-		tried   []string
-		last    *failure            // 最近一次非 2xx 上游响应
-		no429   = map[string]bool{} // 返回过无等待提示 429 的账号
-		netErrs int
+		tried          []string
+		last           *failure            // 最近一次非 2xx 上游响应
+		lastIneligible *bufferedResponse   // 最近一次带地区级 ineligibleTiers 的 200 loadCodeAssist 响应
+		no429          = map[string]bool{} // 返回过无等待提示 429 的账号
+		netErrs        int
 	)
+	writeBuffered := func(b *bufferedResponse) {
+		if b.writeTo(w) != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+	writeFallbackOr502 := func() {
+		switch {
+		case lastIneligible != nil:
+			writeBuffered(lastIneligible)
+		case last != nil:
+			last.writeTo(w)
+		default:
+			writeError(w, http.StatusBadGateway, "UNAVAILABLE", "agy-rotate: 上游网络错误")
+		}
+	}
+	retryNetErr := func(a model.Attempt, errMsg string) bool {
+		a.Status = 0
+		a.Err = errMsg
+		c.logAttempt(a)
+		netErrs++
+		if c.report(ctx, a) && netErrs <= maxNetRetries && a.Try < c.p.cfg.MaxTries {
+			tried = append(tried, a.Email)
+			return true
+		}
+		writeFallbackOr502()
+		return false
+	}
+
 	for try := 1; ; try++ {
 		lease, err := c.p.cfg.Rotator.Pick(ctx, c.group, tried)
 		if err != nil {
 			switch {
 			case ctx.Err() != nil:
+			case lastIneligible != nil:
+				writeBuffered(lastIneligible)
 			case last != nil:
 				last.writeTo(w)
+			case errors.Is(err, model.ErrNoAccount) && netErrs > 0:
+				writeError(w, http.StatusBadGateway, "UNAVAILABLE", "agy-rotate: 上游网络错误")
 			case errors.Is(err, model.ErrNoAccount):
 				writeError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "agy-rotate: 没有可用账号")
 			default:
@@ -183,19 +216,74 @@ func (c *call) run(w http.ResponseWriter) {
 				c.logAttempt(a)
 				return
 			}
-			a.Err = err.Error()
-			c.logAttempt(a)
-			netErrs++
-			if c.report(ctx, a) && netErrs <= maxNetRetries && try < c.p.cfg.MaxTries {
-				tried = append(tried, lease.Email)
+			if retryNetErr(a, err.Error()) {
 				continue
 			}
-			writeError(w, http.StatusBadGateway, "UNAVAILABLE", "agy-rotate: 上游网络错误")
 			return
 		}
 
 		a.Status, a.Header = resp.StatusCode, resp.Header
 		if f == nil {
+			if c.method == "loadCodeAssist" && resp.StatusCode == http.StatusOK {
+				raw, oversized, rerr := readBoundedBody(resp, maxErrorBody)
+				a.Duration = time.Since(start)
+				if rerr != nil {
+					resp.Body.Close()
+					if ctx.Err() != nil {
+						a.Err = "下游已断开"
+						c.logAttempt(a)
+						return
+					}
+					if retryNetErr(a, rerr.Error()) {
+						continue
+					}
+					return
+				}
+				if !oversized {
+					resp.Body.Close()
+					buffered := &bufferedResponse{status: resp.StatusCode, header: resp.Header, raw: raw}
+					switch classifyLoadCodeAssist(raw, resp.Header) {
+					case loadCodeAssistMalformed:
+						if lastIneligible != nil {
+							if retryNetErr(a, "loadCodeAssist 响应体无效或损坏") {
+								continue
+							}
+							return
+						}
+					case loadCodeAssistIneligible:
+						if try < c.p.cfg.MaxTries {
+							c.logAttempt(a, "note", "loadCodeAssist 返回地区级 ineligibleTiers，尝试池内其他账号")
+							c.report(ctx, a)
+							lastIneligible = buffered
+							tried = append(tried, lease.Email)
+							continue
+						}
+					}
+					werr := buffered.writeTo(w)
+					a.Duration = time.Since(start)
+					if werr != nil {
+						a.Err = werr.Error()
+					}
+					c.logAttempt(a)
+					c.report(ctx, a)
+					if werr != nil {
+						panic(http.ErrAbortHandler)
+					}
+					return
+				}
+				if lastIneligible != nil {
+					resp.Body.Close()
+					if retryNetErr(a, "loadCodeAssist 重试响应超过校验上限") {
+						continue
+					}
+					return
+				}
+				// 首次尝试超过缓冲上限的 200 响应不截断，拼回前缀后按流式原样透传。
+				resp.Body = struct {
+					io.Reader
+					io.Closer
+				}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
+			}
 			err := stream(w, resp)
 			a.Duration = time.Since(start)
 			if err != nil {
@@ -226,6 +314,10 @@ func (c *call) run(w http.ResponseWriter) {
 		}
 		last = f
 		if !switchAccount || try >= c.p.cfg.MaxTries || len(no429) >= 2 {
+			if lastIneligible != nil {
+				writeBuffered(lastIneligible)
+				return
+			}
 			f.writeTo(w)
 			return
 		}
@@ -371,6 +463,114 @@ func readFailure(resp *http.Response) *failure {
 		readErr:   err,
 		truncated: truncated,
 	}
+}
+
+// readBoundedBody 最多读取 limit+1 字节，用于检查体积很小的 200 JSON 响应；
+// 超出 limit 时返回 oversized=true 且不关闭 resp.Body，由调用方拼接后继续流式转发。
+func readBoundedBody(resp *http.Response, limit int64) (raw []byte, oversized bool, err error) {
+	raw, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(raw)) > limit {
+		return raw, true, nil
+	}
+	return raw, false, nil
+}
+
+type bufferedResponse struct {
+	status int
+	header http.Header
+	raw    []byte
+}
+
+func (b *bufferedResponse) writeTo(w http.ResponseWriter) error {
+	copyHeader(w.Header(), b.header)
+	w.Header().Del("Content-Length")
+	w.WriteHeader(b.status)
+	_, err := w.Write(b.raw)
+	return err
+}
+
+type loadCodeAssistResult uint8
+
+const (
+	loadCodeAssistClean loadCodeAssistResult = iota
+	loadCodeAssistIneligible
+	loadCodeAssistMalformed
+)
+
+// classifyLoadCodeAssist 检查 200 loadCodeAssist 响应：
+//   - 若 allowedTiers 已含 free-tier，原样透传不换号；
+//   - 仅当 ineligibleTiers 非空且全部条目均为无 validationUrl 的地区级原因（UNSUPPORTED_LOCATION / GEO_RESTRICTED）
+//     时返回 loadCodeAssistIneligible，避免静默掩盖人工验证、封禁或客户端不兼容等原因；
+//   - 对显式声明 gzip 但解压失败/超出校验上限，或非 JSON 对象/损坏 JSON 返回 loadCodeAssistMalformed，
+//     首次尝试仍按原样透传，重试时避免覆盖已保存的合法 200 响应。
+func classifyLoadCodeAssist(raw []byte, hdr http.Header) loadCodeAssistResult {
+	plain := raw
+	ceVals := hdr.Values("Content-Encoding")
+	switch {
+	case len(ceVals) == 0:
+	case len(ceVals) == 1:
+		ce := strings.TrimSpace(ceVals[0])
+		switch {
+		case ce == "" || strings.EqualFold(ce, "identity"):
+		case strings.EqualFold(ce, "gzip"):
+			d, err := gunzip(raw, maxErrorBody)
+			if err != nil || len(d) > maxErrorBody {
+				return loadCodeAssistMalformed
+			}
+			plain = d
+		default:
+			return loadCodeAssistClean
+		}
+	default:
+		return loadCodeAssistClean
+	}
+	first := firstNonJSONSpace(plain)
+	if first != '{' {
+		return loadCodeAssistMalformed
+	}
+	var payload struct {
+		AllowedTiers []struct {
+			ID string `json:"id"`
+		} `json:"allowedTiers"`
+		IneligibleTiers []struct {
+			ReasonCode    string `json:"reasonCode"`
+			ValidationURL string `json:"validationUrl"`
+		} `json:"ineligibleTiers"`
+	}
+	if json.Unmarshal(plain, &payload) != nil {
+		return loadCodeAssistMalformed
+	}
+	for _, t := range payload.AllowedTiers {
+		if t.ID == "free-tier" {
+			return loadCodeAssistClean
+		}
+	}
+	if len(payload.IneligibleTiers) == 0 {
+		return loadCodeAssistClean
+	}
+	for _, t := range payload.IneligibleTiers {
+		if strings.TrimSpace(t.ValidationURL) != "" {
+			return loadCodeAssistClean
+		}
+		code := strings.ToUpper(strings.TrimSpace(t.ReasonCode))
+		if code != "UNSUPPORTED_LOCATION" && code != "GEO_RESTRICTED" {
+			return loadCodeAssistClean
+		}
+	}
+	return loadCodeAssistIneligible
+}
+
+func firstNonJSONSpace(b []byte) byte {
+	for _, c := range b {
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			continue
+		}
+		return c
+	}
+	return 0
 }
 
 func isCorruptGzipErr(err error) bool {
