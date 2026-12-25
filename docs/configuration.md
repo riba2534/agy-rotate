@@ -29,7 +29,13 @@
 
 ## 可选的终端 endpoint
 
-`shim install --endpoint` 和 `client install --endpoint` 仅为终端进程设置 `CLOUD_CODE_URL`，沿用调用方的代理环境。默认的本机代理和远程 agent 均监听回环地址。远程安装跳过 CA，运行时 agent 仍会在会话临时目录初始化 CA，不加载此前的客户端证书包。从默认方式切换到 `--endpoint` 后，此前加入系统信任的 CA 不会自动删除：本机模式可在 macOS 上运行 `agy-rotate ca untrust` 移除，远程模式在 macOS 上如曾写入管理员或系统信任需先执行 `sudo security remove-trusted-cert -d ~/.config/agy-rotate-client/ca.pem` 移除管理员信任再在钥匙串访问中删除对应证书（或直接在钥匙串访问中一并移除），Linux 需手动删除对应系统证书文件并刷新系统证书库。要恢复默认接入方式，请重新安装时省略 `--endpoint`。
+`shim install --endpoint` 和 `client install --endpoint` 仅为终端进程设置 `CLOUD_CODE_URL`，沿用调用方的代理环境。默认的本机代理和远程 agent 均监听回环地址。远程安装跳过 CA，运行时 agent 仍会在会话临时目录初始化 CA，不加载此前的客户端证书包。要恢复默认接入方式，请重新安装时省略 `--endpoint`。
+
+从默认方式切换到 `--endpoint` 后，之前加入系统信任的 CA 不会自动删除，可以手动清理：
+
+- macOS 本机安装：运行 `agy-rotate ca untrust`。
+- macOS 远程安装：先运行 `sudo security remove-trusted-cert -d ~/.config/agy-rotate-client/ca.pem` 移除管理员信任，再到“钥匙串访问”的登录钥匙串里删除 `agy-rotate local CA`。`ca untrust` 不会移除管理员信任，还会删掉同一台机器上本机安装用的同名 CA。
+- Debian/Ubuntu：本机安装删除 `/usr/local/share/ca-certificates/agy-rotate.crt`，远程安装删除 `/usr/local/share/ca-certificates/agy-rotate-client.crt`，然后运行 `sudo update-ca-certificates --fresh`。
 
 ## Compose
 
