@@ -24,4 +24,4 @@
 
 ## 账号选择
 
-推理请求按模型归入 Gemini 或 Claude/GPT 分组。中心模式把 `(machine_id, session_id, group)` 作为租约键。同一个键在空闲超时前复用账号，账号认证失效、验证、停用或分组额度耗尽时释放租约。
+推理请求按模型归入 Gemini 或 Claude/GPT 分组。中心模式把 `(machine_id, session_id, group)` 作为租约键。同一个键在空闲超时前复用账号，账号认证失效、验证、停用、目标分组冷却或额度耗尽时释放租约。

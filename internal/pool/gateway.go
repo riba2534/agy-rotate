@@ -3,29 +3,50 @@ package pool
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
-// LeaseFor 返回指定账号的令牌，供中心网关保持会话粘性。
-// 账号仍由账号池检查 enabled、status 和 token 刷新状态。
-func (p *Pool) LeaseFor(ctx context.Context, email string) (model.Lease, error) {
-	p.mu.Lock()
-	a, ok := p.accounts[email]
-	if !ok {
-		p.mu.Unlock()
-		return model.Lease{}, fmt.Errorf("%w：%s", model.ErrNotFound, email)
+// LeaseFor 返回指定账号在目标分组的令牌，供中心网关保持会话粘性。
+// 复用账号池的资格校验（禁用、状态、授权、分组冷却与额度可用性），保留未用尽时的粘性；
+// 刷新令牌返回后会重新校验资格，避免在等待刷新期间已被冷却、禁用或耗尽的账号继续被租出。
+func (p *Pool) LeaseFor(ctx context.Context, email string, group model.Group) (model.Lease, error) {
+	if err := ctx.Err(); err != nil {
+		return model.Lease{}, err
 	}
-	if !a.Enabled || a.Status != model.StatusActive || a.RefreshToken == "" {
-		status, detail := a.Status, a.StatusDetail
-		p.mu.Unlock()
-		return model.Lease{}, fmt.Errorf("账号 %s 不可用：%s %s", email, status, detail)
+	if _, err := p.leaseAccount(email, group, p.now()); err != nil {
+		return model.Lease{}, err
 	}
-	project := a.Project
-	p.mu.Unlock()
 	token, err := p.Token(ctx, email, false)
+	if err := ctx.Err(); err != nil {
+		return model.Lease{}, err
+	}
+	if err != nil {
+		return model.Lease{}, err
+	}
+	project, err := p.leaseAccount(email, group, p.now())
 	if err != nil {
 		return model.Lease{}, err
 	}
 	return model.Lease{Email: email, AccessToken: token, Project: project}, nil
+}
+
+func (p *Pool) leaseAccount(email string, group model.Group, now time.Time) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a, ok := p.accounts[email]
+	if !ok {
+		return "", notFound(email)
+	}
+	var why string
+	if group != "" {
+		_, why = p.eligible(email, group, nil, now)
+	} else {
+		why = p.blocked(email, nil)
+	}
+	if why != "" {
+		return "", fmt.Errorf("账号 %s 不可用：%s", email, why)
+	}
+	return a.Project, nil
 }

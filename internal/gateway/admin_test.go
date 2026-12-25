@@ -25,7 +25,7 @@ func (r *sequenceRotator) Pick(context.Context, model.Group, []string) (model.Le
 	return model.Lease{Email: email, AccessToken: "token", Project: "project"}, nil
 }
 
-func (r *sequenceRotator) LeaseFor(_ context.Context, email string) (model.Lease, error) {
+func (r *sequenceRotator) LeaseFor(_ context.Context, email string, _ model.Group) (model.Lease, error) {
 	return model.Lease{Email: email, AccessToken: "token", Project: "project"}, nil
 }
 

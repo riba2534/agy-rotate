@@ -2,6 +2,7 @@ package lease
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -14,14 +15,18 @@ type fakeRot struct {
 	picks        int
 	reports      int
 	reportSwitch bool
+	pickEmail    string
+	pickErr      error
+	onPick       func(context.Context, model.Group, []string) (model.Lease, error)
 	pickGate     chan struct{}
 	picked       chan struct{}
 }
 
-func (f *fakeRot) Pick(context.Context, model.Group, []string) (model.Lease, error) {
+func (f *fakeRot) Pick(ctx context.Context, group model.Group, exclude []string) (model.Lease, error) {
 	f.mu.Lock()
 	f.picks++
 	gate, picked := f.pickGate, f.picked
+	onPick, pickEmail, pickErr := f.onPick, f.pickEmail, f.pickErr
 	f.mu.Unlock()
 	if picked != nil {
 		picked <- struct{}{}
@@ -29,7 +34,16 @@ func (f *fakeRot) Pick(context.Context, model.Group, []string) (model.Lease, err
 	if gate != nil {
 		<-gate
 	}
-	return model.Lease{Email: "a@example.com", AccessToken: "t", Project: "p"}, nil
+	if onPick != nil {
+		return onPick(ctx, group, exclude)
+	}
+	if pickErr != nil {
+		return model.Lease{}, pickErr
+	}
+	if pickEmail == "" {
+		pickEmail = "a@example.com"
+	}
+	return model.Lease{Email: pickEmail, AccessToken: "t", Project: "p"}, nil
 }
 func (f *fakeRot) Token(context.Context, string, bool) (string, error) { return "t", nil }
 func (f *fakeRot) Report(context.Context, model.Attempt) bool {
@@ -40,15 +54,24 @@ func (f *fakeRot) Report(context.Context, model.Attempt) bool {
 }
 
 type fakeAccounts struct {
-	mu    sync.Mutex
-	calls int
+	mu        sync.Mutex
+	calls     int
+	lastEmail string
+	lastGroup model.Group
+	fn        func(context.Context, string, model.Group) (model.Lease, error)
 }
 
-func (f *fakeAccounts) LeaseFor(context.Context, string) (model.Lease, error) {
+func (f *fakeAccounts) LeaseFor(ctx context.Context, email string, group model.Group) (model.Lease, error) {
 	f.mu.Lock()
 	f.calls++
+	f.lastEmail = email
+	f.lastGroup = group
+	fn := f.fn
 	f.mu.Unlock()
-	return model.Lease{Email: "a@example.com", AccessToken: "t", Project: "p"}, nil
+	if fn != nil {
+		return fn(ctx, email, group)
+	}
+	return model.Lease{Email: email, AccessToken: "t", Project: "p"}, nil
 }
 
 type fakeSessionStore struct {
@@ -199,12 +222,12 @@ type slowAccounts struct {
 	during func()
 }
 
-func (f *slowAccounts) LeaseFor(ctx context.Context, email string) (model.Lease, error) {
+func (f *slowAccounts) LeaseFor(ctx context.Context, email string, group model.Group) (model.Lease, error) {
 	if during := f.during; during != nil {
 		f.during = nil
 		during()
 	}
-	return f.fakeAccounts.LeaseFor(ctx, email)
+	return f.fakeAccounts.LeaseFor(ctx, email, group)
 }
 
 func TestSchedulerKeepsLeaseWhileFetchingToken(t *testing.T) {
@@ -234,5 +257,246 @@ func TestSchedulerKeepsLeaseWhileFetchingToken(t *testing.T) {
 	// 只有两个会话的首次请求走基础池，原会话的租约一直保留。
 	if base.picks != 2 || accounts.calls != 2 {
 		t.Fatalf("租约在取令牌期间丢失：base.picks=%d accounts.calls=%d", base.picks, accounts.calls)
+	}
+}
+
+func TestSchedulerLeaseForPassesGroup(t *testing.T) {
+	base := &fakeRot{}
+	accounts := &fakeAccounts{}
+	s, err := New(Config{Base: base, Accounts: accounts, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithIdentity(context.Background(), Identity{MachineID: "m", SessionID: "s"})
+	for _, g := range []model.Group{model.GroupGemini, model.Group3P} {
+		if _, err := s.Pick(ctx, g, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Pick(ctx, g, nil); err != nil {
+			t.Fatal(err)
+		}
+		if accounts.lastGroup != g {
+			t.Fatalf("LeaseFor 未透传目标分组：want=%s got=%s", g, accounts.lastGroup)
+		}
+	}
+}
+
+func TestSchedulerCanceledContextPreservesLease(t *testing.T) {
+	base := &fakeRot{pickEmail: "a@example.com"}
+	accounts := &fakeAccounts{}
+	st := &fakeSessionStore{}
+	s, err := New(Config{Base: base, Accounts: accounts, Store: st, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveCtx := WithIdentity(context.Background(), Identity{MachineID: "m", SessionID: "s"})
+	k := key{machine: "m", session: "s", group: model.GroupGemini}
+
+	if _, err := s.Pick(liveCtx, model.GroupGemini, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 已取消 ctx 直接返回，不调用 LeaseFor/base.Pick，也不释放租约。
+	preCanceled, preCancel := context.WithCancel(liveCtx)
+	preCancel()
+	if _, err := s.Pick(preCanceled, model.GroupGemini, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消 ctx 应返回 context.Canceled，得到 %v", err)
+	}
+	if accounts.calls != 0 || base.picks != 1 || st.releases != 0 {
+		t.Fatalf("已取消 ctx 不应触发调用或释放：calls=%d picks=%d releases=%d", accounts.calls, base.picks, st.releases)
+	}
+
+	// 2. LeaseFor 期间请求被取消（无论返回 ctx.Err()、其他错误还是 nil），都应直接返回取消错误并保留健康租约。
+	for _, tc := range []struct {
+		name string
+		ret  func(context.Context) (model.Lease, error)
+	}{
+		{"ctx_err", func(ctx context.Context) (model.Lease, error) { return model.Lease{}, ctx.Err() }},
+		{"unrelated_err", func(context.Context) (model.Lease, error) { return model.Lease{}, errors.New("temporary error") }},
+		{"nil_err", func(context.Context) (model.Lease, error) {
+			return model.Lease{Email: "a@example.com", AccessToken: "t", Project: "p"}, nil
+		}},
+	} {
+		t.Run("lease_for_"+tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(liveCtx)
+			accounts.fn = func(ctx context.Context, _ string, _ model.Group) (model.Lease, error) {
+				cancel()
+				return tc.ret(ctx)
+			}
+			if _, err := s.Pick(ctx, model.GroupGemini, nil); !errors.Is(err, context.Canceled) {
+				t.Fatalf("LeaseFor 期间取消应返回 context.Canceled，得到 %v", err)
+			}
+			if base.picks != 1 || st.releases != 0 {
+				t.Fatalf("取消不应释放租约或回退基础池：picks=%d releases=%d", base.picks, st.releases)
+			}
+		})
+	}
+	accounts.fn = nil
+	if l, err := s.Pick(liveCtx, model.GroupGemini, nil); err != nil || l.Email != "a@example.com" {
+		t.Fatalf("健康租约应保持有效，得到 %+v, %v", l, err)
+	}
+	if base.picks != 1 || accounts.calls != 4 {
+		t.Fatalf("恢复后应继续复用原租约：picks=%d calls=%d", base.picks, accounts.calls)
+	}
+
+	// 3. 排除原账号进入回退路径：回退期间取消应返回 context.Canceled 且不改写或释放原租约。
+	fbCancelCtx, fbCancel := context.WithCancel(liveCtx)
+	base.onPick = func(context.Context, model.Group, []string) (model.Lease, error) {
+		fbCancel()
+		return model.Lease{Email: "b@example.com", AccessToken: "t", Project: "p"}, nil
+	}
+	if _, err := s.Pick(fbCancelCtx, model.GroupGemini, []string{"a@example.com"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("回退期间取消应返回 context.Canceled，得到 %v", err)
+	}
+	s.mu.Lock()
+	gotEntry, ok := s.entries[k]
+	s.mu.Unlock()
+	if !ok || gotEntry.email != "a@example.com" || st.releases != 0 {
+		t.Fatalf("回退取消不应改写或释放原租约：ok=%v entry=%+v releases=%d", ok, gotEntry, st.releases)
+	}
+
+	// 4. accounts == nil 的路径上，请求取消同样应保留租约且不重复调用 base.Pick。
+	nilBase := &fakeRot{pickEmail: "a@example.com"}
+	nilStore := &fakeSessionStore{}
+	nilSched, err := New(Config{Base: nilBase, Store: nilStore, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nilSched.Pick(liveCtx, model.GroupGemini, nil); err != nil {
+		t.Fatal(err)
+	}
+	nilCtx, nilCancel := context.WithCancel(liveCtx)
+	nilBase.onPick = func(context.Context, model.Group, []string) (model.Lease, error) {
+		nilCancel()
+		return model.Lease{}, errors.New("unrelated error")
+	}
+	if _, err := nilSched.Pick(nilCtx, model.GroupGemini, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("accounts == nil 取消应返回 context.Canceled，得到 %v", err)
+	}
+	if nilBase.picks != 2 || nilStore.releases != 0 {
+		t.Fatalf("accounts == nil 取消不应释放租约或再次回退：picks=%d releases=%d", nilBase.picks, nilStore.releases)
+	}
+	nilSched.mu.Lock()
+	gotEntry, ok = nilSched.entries[k]
+	nilSched.mu.Unlock()
+	if !ok || gotEntry.email != "a@example.com" {
+		t.Fatalf("accounts == nil 取消应保留原租约：ok=%v entry=%+v", ok, gotEntry)
+	}
+
+	// 5. 直接委托基础池路径（无身份或空分组）上，调用期间 ctx 取消也应返回 context.Canceled。
+	for _, tc := range []struct {
+		name  string
+		base  context.Context
+		group model.Group
+	}{
+		{"no_identity", context.Background(), model.GroupGemini},
+		{"empty_group", liveCtx, ""},
+	} {
+		t.Run("direct_"+tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(tc.base)
+			base.onPick = func(context.Context, model.Group, []string) (model.Lease, error) {
+				cancel()
+				return model.Lease{Email: "a@example.com", AccessToken: "t", Project: "p"}, nil
+			}
+			if _, err := s.Pick(ctx, tc.group, nil); !errors.Is(err, context.Canceled) {
+				t.Fatalf("直接委托期间取消应返回 context.Canceled，得到 %v", err)
+			}
+		})
+	}
+	base.onPick = nil
+}
+
+func TestSchedulerDelayedLeaseForFailurePreservesNewBinding(t *testing.T) {
+	base := &fakeRot{pickEmail: "a@example.com", reportSwitch: true}
+	accounts := &fakeAccounts{}
+	st := &fakeSessionStore{}
+	s, err := New(Config{Base: base, Accounts: accounts, Store: st, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithIdentity(context.Background(), Identity{MachineID: "m", SessionID: "s"})
+	k := key{machine: "m", session: "s", group: model.GroupGemini}
+
+	// 初始绑定到 a@example.com。
+	if l, err := s.Pick(ctx, model.GroupGemini, nil); err != nil || l.Email != "a@example.com" {
+		t.Fatalf("初始 Pick = %+v, %v", l, err)
+	}
+
+	// 模拟请求 1 调用 LeaseFor("a@example.com") 慢返回失败；期间请求 2 已切换并绑定到 b@example.com。
+	inLeaseFor := make(chan struct{})
+	finishOld := make(chan struct{})
+	accounts.fn = func(_ context.Context, email string, _ model.Group) (model.Lease, error) {
+		if email == "a@example.com" {
+			close(inLeaseFor)
+			<-finishOld
+			return model.Lease{}, errors.New("cooldown")
+		}
+		return model.Lease{Email: email, AccessToken: "t", Project: "p"}, nil
+	}
+
+	oldErrCh := make(chan error, 1)
+	go func() {
+		_, err := s.Pick(ctx, model.GroupGemini, nil)
+		oldErrCh <- err
+	}()
+	<-inLeaseFor
+
+	// 请求 2 释放旧绑定并建立新绑定 b@example.com。
+	if !s.Report(ctx, model.Attempt{Email: "a@example.com", Group: model.GroupGemini, Status: 429}) {
+		t.Fatal("Report 应触发换号")
+	}
+	base.mu.Lock()
+	base.pickEmail = "b@example.com"
+	base.mu.Unlock()
+	if l, err := s.Pick(ctx, model.GroupGemini, nil); err != nil || l.Email != "b@example.com" {
+		t.Fatalf("新绑定 Pick = %+v, %v", l, err)
+	}
+
+	// 让请求 1 回退到 base.Pick 时报错，纯粹观察 releaseKey 是否误删 b@example.com。
+	base.mu.Lock()
+	base.pickErr = model.ErrNoAccount
+	base.mu.Unlock()
+	close(finishOld)
+	if err := <-oldErrCh; !errors.Is(err, model.ErrNoAccount) {
+		t.Fatalf("期望旧请求回退得到 ErrNoAccount，得到 %v", err)
+	}
+
+	st.mu.Lock()
+	releases := st.releases
+	st.mu.Unlock()
+	if releases != 0 {
+		t.Fatalf("旧账号 LeaseFor 延迟失败不应持久化释放新绑定，releases=%d", releases)
+	}
+	s.mu.Lock()
+	gotEntry, ok := s.entries[k]
+	s.mu.Unlock()
+	if !ok || gotEntry.email != "b@example.com" {
+		t.Fatalf("新绑定 b@example.com 不应被误删：ok=%v entry=%+v", ok, gotEntry)
+	}
+
+	// 后续请求仍命中 b@example.com，无需重选。
+	base.mu.Lock()
+	base.pickErr = nil
+	base.mu.Unlock()
+	if l, err := s.Pick(ctx, model.GroupGemini, nil); err != nil || l.Email != "b@example.com" {
+		t.Fatalf("后续请求应继续复用 b@example.com，得到 %+v, %v", l, err)
+	}
+	if accounts.lastEmail != "b@example.com" {
+		t.Fatalf("期望 LeaseFor 命中 b@example.com，got=%s", accounts.lastEmail)
+	}
+
+	// 显式 Release 仍应无条件释放当前绑定。
+	s.Release("m", "s", model.GroupGemini)
+	st.mu.Lock()
+	releases = st.releases
+	st.mu.Unlock()
+	if releases != 1 {
+		t.Fatalf("显式 Release 应持久化释放一次，releases=%d", releases)
+	}
+	s.mu.Lock()
+	_, ok = s.entries[k]
+	s.mu.Unlock()
+	if ok {
+		t.Fatal("显式 Release 后租约应被清除")
 	}
 }
