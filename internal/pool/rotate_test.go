@@ -775,10 +775,15 @@ func TestSchedulerSharedAccount429CooldownSwitchesSecondSession(t *testing.T) {
 	ctx2 := lease.WithIdentity(context.Background(), lease.Identity{MachineID: "m1", SessionID: "s2"})
 
 	for _, tc := range []struct {
-		ctx context.Context
-		g   model.Group
-	}{{ctx1, gem}, {ctx2, gem}, {ctx2, p3}} {
-		l, err := s.Pick(tc.ctx, tc.g, nil)
+		ctx     context.Context
+		g       model.Group
+		exclude []string
+	}{
+		{ctx1, gem, nil},
+		{ctx2, gem, []string{"b@x"}}, // 让 s2 与 s1 共享 a@x，验证共享账号 429 冷却切换
+		{ctx2, p3, nil},
+	} {
+		l, err := s.Pick(tc.ctx, tc.g, tc.exclude)
 		if err != nil || l.Email != "a@x" {
 			t.Fatalf("初始 Pick(%s) = %+v, %v，期望 a@x", tc.g, l, err)
 		}
@@ -845,7 +850,7 @@ func TestSchedulerQuotaRefreshEligibility(t *testing.T) {
 		},
 		{
 			name:            "below_threshold_retains_pin",
-			initialQuota:    pro(0.5, 1),
+			initialQuota:    pro(1, 1),
 			refreshedQuota:  pro(0.05, 1),
 			targetGroup:     gem,
 			wantTarget:      "a@x",
