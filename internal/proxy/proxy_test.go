@@ -21,10 +21,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/riba2534/agy-rotate/internal/certs"
+	"github.com/riba2534/agy-rotate/internal/lease"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
@@ -1361,4 +1363,541 @@ func TestForwardRequestBodyLimitsAndErrors(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestLoadCodeAssistIneligibleFallback(t *testing.T) {
+	const loadPath = "/v1internal:loadCodeAssist"
+	const ineligibleJSONA = `{"currentTier":{"id":"standard-tier"},"paidTier":{"id":"g1-ultra-tier"},"allowedTiers":[{"id":"standard-tier"}],"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","reasonMessage":"not available in your location","tierId":"free-tier"}],"cloudaicompanionProject":"proj-a"}`
+	const ineligibleJSONB = `{"currentTier":{"id":"standard-tier"},"paidTier":{"id":"g1-ultra-tier"},"allowedTiers":[{"id":"standard-tier"}],"ineligibleTiers":[{"reasonCode":"GEO_RESTRICTED","reasonMessage":"geo restricted","tierId":"free-tier"}],"cloudaicompanionProject":"proj-b"}`
+	const cleanJSON = `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-ultra-tier"},"allowedTiers":[{"id":"free-tier"},{"id":"standard-tier"}],"cloudaicompanionProject":"proj-clean"}`
+
+	gzipBytes := func(t *testing.T, s string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := io.WriteString(zw, s); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	t.Run("首个账号返回地区级 ineligibleTiers 时自动尝试池内下一个可用账号", func(t *testing.T) {
+		rot := &fakeRotator{accounts: []string{"hk@x", "us@x"}}
+		h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+				w.Header().Set("X-Account", "hk")
+				_, _ = io.WriteString(w, ineligibleJSONA)
+				return
+			}
+			w.Header().Set("X-Account", "us")
+			_, _ = io.WriteString(w, cleanJSON)
+		}, nil)
+		code, body := h.post(t, loadPath, `{"metadata":{"ideType":"ANTIGRAVITY"}}`)
+		if code != http.StatusOK || body != cleanJSON {
+			t.Fatalf("got %d %q, want 200 %q", code, body, cleanJSON)
+		}
+		excludes, reports := rot.snapshot()
+		if len(excludes) != 2 || !slices.Equal(excludes[1], []string{"hk@x"}) {
+			t.Fatalf("excludes=%v, want retry excluding hk@x", excludes)
+		}
+		if len(reports) != 2 || reports[0].Status != http.StatusOK || reports[1].Status != http.StatusOK {
+			t.Fatalf("both attempts should report 200 without penalizing hk@x: %+v", reports)
+		}
+	})
+
+	t.Run("gzip 压缩的地区级 ineligibleTiers 同样触发换号并原样透传干净账号响应", func(t *testing.T) {
+		inGz := gzipBytes(t, ineligibleJSONA)
+		okGz := gzipBytes(t, cleanJSON)
+		rot := &fakeRotator{accounts: []string{"hk@x", "us@x"}}
+		h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+				_, _ = w.Write(inGz)
+				return
+			}
+			_, _ = w.Write(okGz)
+		}, nil)
+		req, _ := http.NewRequest(http.MethodPost, h.srv.URL+loadPath, strings.NewReader(`{}`))
+		req.Header.Set("Accept-Encoding", "gzip")
+		resp, err := (&http.Client{Transport: &http.Transport{DisableCompression: true}}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Encoding") != "gzip" || !bytes.Equal(raw, okGz) {
+			t.Fatalf("status=%d ce=%q len=%d want=%d", resp.StatusCode, resp.Header.Get("Content-Encoding"), len(raw), len(okGz))
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 2 {
+			t.Fatalf("expected 2 picks, got %d", len(excludes))
+		}
+	})
+
+	t.Run("全部账号均带地区级 ineligibleTiers 时原样返回最后一次真实 200", func(t *testing.T) {
+		rot := &fakeRotator{accounts: []string{"a@x", "b@x"}}
+		h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Header.Get("Authorization") == "Bearer tok-a@x" {
+				w.Header().Set("X-From", "a")
+				_, _ = io.WriteString(w, ineligibleJSONA)
+				return
+			}
+			w.Header().Set("X-From", "b")
+			_, _ = io.WriteString(w, ineligibleJSONB)
+		}, nil)
+		resp, err := http.Post(h.srv.URL+loadPath, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("X-From") != "b" || string(body) != ineligibleJSONB {
+			t.Fatalf("got %d from=%q body=%q, want 200 from=b %q", resp.StatusCode, resp.Header.Get("X-From"), body, ineligibleJSONB)
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 3 { // a@x -> b@x -> ErrNoAccount
+			t.Fatalf("expected 3 Pick calls (2 accounts + exhaustion), got %d", len(excludes))
+		}
+	})
+
+	t.Run("非地区级原因、人工验证挑战及已允许 free-tier 均原样透传不换号", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{"验证挑战必须保留", `{"ineligibleTiers":[{"reasonCode":"VALIDATION_REQUIRED","validationUrl":"https://accounts.google.com/verify"}]}`},
+			{"仅地区码但带验证链接必须保留", `{"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","tierId":"free-tier","validationUrl":"https://accounts.google.com/verify"}]}`},
+			{"带验证链接的混合项必须保留", `{"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","tierId":"free-tier"},{"reasonCode":"VALIDATION_REQUIRED","validationUrl":"https://accounts.google.com/verify"}]}`},
+			{"地区与封禁混合项（地区在前）必须保留", `{"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","tierId":"free-tier"},{"reasonCode":"ACCOUNT_SUSPENDED"}]}`},
+			{"地区与封禁混合项（封禁在前）必须保留", `{"ineligibleTiers":[{"reasonCode":"ACCOUNT_SUSPENDED"},{"reasonCode":"UNSUPPORTED_LOCATION","tierId":"free-tier"}]}`},
+			{"地区与条款违规混合项必须保留", `{"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION"},{"reasonCode":"TOS_VIOLATION"}]}`},
+			{"封禁与条款状态不静默替号", `{"ineligibleTiers":[{"reasonCode":"ACCOUNT_SUSPENDED"}]}`},
+			{"TOS 违规不静默替号", `{"ineligibleTiers":[{"reasonCode":"TOS_VIOLATION"}]}`},
+			{"客户端版本过旧", `{"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_CLIENT","reasonMessage":"old client"}]}`},
+			{"仅 reasonMessage", `{"ineligibleTiers":[{"reasonMessage":"old client"}]}`},
+			{"未知 reasonCode", `{"ineligibleTiers":[{"reasonCode":"UNKNOWN_CLIENT_REASON"}]}`},
+			{"空 ineligibleTiers", `{"currentTier":{"id":"free-tier"},"ineligibleTiers":[]}`},
+			{"allowedTiers 已含 free-tier", `{"allowedTiers":[{"id":"free-tier"}],"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","tierId":"other"}]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rot := &fakeRotator{accounts: []string{"a@x", "b@x"}}
+				h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, tc.payload)
+				}, nil)
+				code, body := h.post(t, loadPath, `{}`)
+				if code != http.StatusOK || body != tc.payload {
+					t.Fatalf("got %d %q, want 200 %q", code, body, tc.payload)
+				}
+				if excludes, _ := rot.snapshot(); len(excludes) != 1 {
+					t.Fatalf("%s should not switch accounts, picks=%d", tc.name, len(excludes))
+				}
+			})
+		}
+	})
+
+	t.Run("后续账号返回错误或畸形响应时均保底返回首个账号的完整 200", func(t *testing.T) {
+		corruptGz := append([]byte(nil), gzipBytes(t, cleanJSON)...)
+		corruptGz[len(corruptGz)-1] ^= 0xff
+
+		var hugeGz bytes.Buffer
+		zw, _ := gzip.NewWriterLevel(&hugeGz, gzip.BestCompression)
+		_, _ = zw.Write([]byte(`{"pad":"` + strings.Repeat("a", maxErrorBody+4096) + `"}`))
+		_ = zw.Close()
+
+		cases := []struct {
+			name    string
+			setup   func(t *testing.T) (*harness, *fakeRotator)
+			wantSts []int
+		}{
+			{
+				name: "HTTP 503",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "bad@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = io.WriteString(w, `{"error":{"status":"UNAVAILABLE"}}`)
+					}, nil)
+					return h, rot
+				},
+				wantSts: []int{200, 503},
+			},
+			{
+				name: "网络错误",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "bad@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("X-Winner", "hk")
+						_, _ = io.WriteString(w, ineligibleJSONA)
+					}, func(c *Config) { c.Transport = failToken{[]string{"tok-bad@x"}, http.DefaultTransport} })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "MaxTries 末次读体截断",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "broken@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					var calls atomic.Int32
+					rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if calls.Add(1) == 1 {
+							return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}, "X-Winner": []string{"hk"}}, Body: io.NopCloser(strings.NewReader(ineligibleJSONA)), Request: r}, nil
+						}
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: &errBodyReader{data: []byte(`{"partial":`), err: io.ErrUnexpectedEOF}, Request: r}, nil
+					})
+					h := newHarness(t, rot, nil, func(c *Config) { c.MaxTries = 2; c.Transport = rt })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "截断 JSON 响应体",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "bad@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+						_, _ = io.WriteString(w, `{"partial":`)
+					}, func(c *Config) { c.MaxTries = 2 })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "空响应体",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "empty@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+					}, func(c *Config) { c.MaxTries = 2 })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "HTML 错误页",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "html@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+						_, _ = io.WriteString(w, `<html>bad gateway</html>`)
+					}, func(c *Config) { c.MaxTries = 2 })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "top-level null",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "null@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+						_, _ = io.WriteString(w, "null")
+					}, func(c *Config) { c.MaxTries = 2 })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "非 JSON 空白前缀",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "vspace@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+						_, _ = io.WriteString(w, "\v{}")
+					}, func(c *Config) { c.MaxTries = 2 })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "重试返回超大响应超过校验上限",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "huge@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+						_, _ = io.WriteString(w, `{"pad":"`+strings.Repeat("x", maxErrorBody+4096)+`"}`)
+					}, func(c *Config) { c.MaxTries = 2 })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "损坏 gzip 校验和",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "corrupt@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+						w.Header().Set("Content-Encoding", "gzip")
+						_, _ = w.Write(corruptGz)
+					}, func(c *Config) { c.MaxTries = 2 })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+			{
+				name: "gzip 解压体积超过校验上限",
+				setup: func(t *testing.T) (*harness, *fakeRotator) {
+					rot := &fakeRotator{accounts: []string{"hk@x", "bomb@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+					h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") == "Bearer tok-hk@x" {
+							w.Header().Set("X-Winner", "hk")
+							_, _ = io.WriteString(w, ineligibleJSONA)
+							return
+						}
+						w.Header().Set("Content-Encoding", "gzip")
+						_, _ = w.Write(hugeGz.Bytes())
+					}, func(c *Config) { c.MaxTries = 2 })
+					return h, rot
+				},
+				wantSts: []int{200, 0},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h, rot := tc.setup(t)
+				req, _ := http.NewRequest(http.MethodPost, h.srv.URL+loadPath, strings.NewReader(`{}`))
+				req.Header.Set("Accept-Encoding", "gzip")
+				resp, err := (&http.Client{Transport: &http.Transport{DisableCompression: true}}).Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Winner") != "hk" || resp.Header.Get("Content-Encoding") != "" || string(body) != ineligibleJSONA {
+					t.Fatalf("%s: got status=%d winner=%q ce=%q body=%q, want 200 hk %q", tc.name, resp.StatusCode, resp.Header.Get("X-Winner"), resp.Header.Get("Content-Encoding"), body, ineligibleJSONA)
+				}
+				_, reports := rot.snapshot()
+				if len(reports) != len(tc.wantSts) {
+					t.Fatalf("%s: reports=%+v, want statuses %v", tc.name, reports, tc.wantSts)
+				}
+				for i, want := range tc.wantSts {
+					if reports[i].Status != want {
+						t.Fatalf("%s: report[%d].Status=%d, want %d", tc.name, i, reports[i].Status, want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("单账号 200 读体截断返回 502（含 MaxTries=1），且 429 后读体失败保留 429 与 Retry-After", func(t *testing.T) {
+		for _, maxTries := range []int{1, 3} {
+			rot := &fakeRotator{accounts: []string{"only@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       &errBodyReader{data: []byte(`{"partial":`), err: io.ErrUnexpectedEOF},
+					Request:    r,
+				}, nil
+			})
+			h := newHarness(t, rot, nil, func(c *Config) { c.MaxTries = maxTries; c.Transport = rt })
+			code, body := h.post(t, loadPath, `{}`)
+			if code != http.StatusBadGateway || !strings.Contains(body, "上游网络错误") {
+				t.Fatalf("MaxTries=%d truncated 200 got %d %q, want 502 上游网络错误", maxTries, code, body)
+			}
+		}
+
+		// 首次畸形 JSON（无 lastIneligible）保持原样透传
+		for _, rawBody := range []string{"", "<html>ok</html>", "null"} {
+			rot := &fakeRotator{accounts: []string{"a@x", "b@x"}}
+			h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, rawBody)
+			}, nil)
+			code, body := h.post(t, loadPath, `{}`)
+			if code != http.StatusOK || body != rawBody {
+				t.Fatalf("first-attempt passthrough for %q got %d %q", rawBody, code, body)
+			}
+			if excludes, _ := rot.snapshot(); len(excludes) != 1 {
+				t.Fatalf("first-attempt malformed %q should not switch accounts, picks=%d", rawBody, len(excludes))
+			}
+		}
+
+		// 429 后连续两次 200 读体失败，最终仍保底返回 429 及 Retry-After
+		rot := &fakeRotator{accounts: []string{"r429@x", "eof1@x", "eof2@x"}}
+		var calls atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Retry-After": []string{"42"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"status":"RESOURCE_EXHAUSTED"}}`)),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       &errBodyReader{data: []byte(`{"partial":`), err: io.ErrUnexpectedEOF},
+				Request:    r,
+			}, nil
+		})
+		h := newHarness(t, rot, nil, func(c *Config) { c.MaxTries = 3; c.Transport = rt })
+		resp, err := http.Post(h.srv.URL+loadPath, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "42" || calls.Load() != 3 {
+			t.Fatalf("got status=%d Retry-After=%q calls=%d, want 429 Retry-After=42 calls=3", resp.StatusCode, resp.Header.Get("Retry-After"), calls.Load())
+		}
+	})
+
+	t.Run("超过 maxErrorBody 的 200 loadCodeAssist 响应完整流式透传不截断", func(t *testing.T) {
+		large := `{"pad":"` + strings.Repeat("x", maxErrorBody+4096) + `"}`
+		rot := &fakeRotator{accounts: []string{"a@x", "b@x"}}
+		h := newHarness(t, rot, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, large)
+		}, nil)
+		code, body := h.post(t, loadPath, `{}`)
+		if code != http.StatusOK || body != large {
+			t.Fatalf("oversized loadCodeAssist truncated: status=%d len=%d want=%d", code, len(body), len(large))
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 1 {
+			t.Fatalf("oversized 200 should not switch accounts, picks=%d", len(excludes))
+		}
+	})
+
+	t.Run("读取 200 loadCodeAssist 响应体中断时按网络错误重试", func(t *testing.T) {
+		rot := &fakeRotator{accounts: []string{"a@x", "b@x"}, reportFn: func(a model.Attempt) bool { return a.Status == 0 }}
+		var calls atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       &errBodyReader{data: []byte(`{"partial":`), err: io.ErrUnexpectedEOF},
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(cleanJSON)),
+				Request:    r,
+			}, nil
+		})
+		h := newHarness(t, rot, nil, func(c *Config) { c.Transport = rt })
+		code, body := h.post(t, loadPath, `{}`)
+		if code != http.StatusOK || body != cleanJSON {
+			t.Fatalf("got %d %q, want 200 %q", code, body, cleanJSON)
+		}
+		if excludes, _ := rot.snapshot(); len(excludes) != 2 {
+			t.Fatalf("read error should retry on next account, picks=%d", len(excludes))
+		}
+	})
+
+	t.Run("远程网关模式下 loadCodeAssist 回退不破坏既有会话租约", func(t *testing.T) {
+		rot := &fakeRotator{accounts: []string{"hk@x", "us@x"}}
+		leaser := &fakeAccountLeaser{}
+		sched, err := lease.New(lease.Config{
+			Base:     rot,
+			Accounts: leaser,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := lease.Identity{MachineID: "m1", SessionID: "s1"}
+		ctx := lease.WithIdentity(context.Background(), id)
+		// 先为远程会话建立 Gemini 分组租约（绑定到 hk@x）。
+		gotLease, err := sched.Pick(ctx, model.GroupGemini, nil)
+		if err != nil || gotLease.Email != "hk@x" {
+			t.Fatalf("initial session lease = %+v, %v; want hk@x", gotLease, err)
+		}
+
+		var genAuth string
+		p := New(Config{
+			Rotator: sched,
+			Log:     slog.New(slog.DiscardHandler),
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, ":loadCodeAssist") {
+					body := ineligibleJSONA
+					if r.Header.Get("Authorization") == "Bearer tok-us@x" {
+						body = cleanJSON
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+						Request:    r,
+					}, nil
+				}
+				genAuth = r.Header.Get("Authorization")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+					Request:    r,
+				}, nil
+			}),
+		})
+
+		req := httptest.NewRequest(http.MethodPost, loadPath, strings.NewReader(`{}`)).WithContext(ctx)
+		req.Host = "127.0.0.1:18121"
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.String() != cleanJSON {
+			t.Fatalf("remote loadCodeAssist got %d %q, want 200 %q", rec.Code, rec.Body.String(), cleanJSON)
+		}
+		picksBeforeGen, _ := rot.snapshot()
+
+		// 紧接着的生成请求必须经 LeaseFor 复用既有租约（不触发新的 Base.Pick），保持绑定到 hk@x。
+		genReq := httptest.NewRequest(http.MethodPost, "/v1internal:generateContent", strings.NewReader(`{"model":"gemini-2.5-pro"}`)).WithContext(ctx)
+		genReq.Host = "127.0.0.1:18121"
+		genRec := httptest.NewRecorder()
+		p.ServeHTTP(genRec, genReq)
+		if genRec.Code != http.StatusOK || genAuth != "Bearer tok-hk@x" {
+			t.Fatalf("existing lease must stay pinned to hk@x: status=%d auth=%q", genRec.Code, genAuth)
+		}
+		picksAfterGen, _ := rot.snapshot()
+		if len(picksAfterGen) != len(picksBeforeGen) || leaser.calls.Load() != 1 {
+			t.Fatalf("expected LeaseFor reuse without fresh Pick: picks %d->%d, leaseForCalls=%d", len(picksBeforeGen), len(picksAfterGen), leaser.calls.Load())
+		}
+	})
+}
+
+type fakeAccountLeaser struct {
+	calls atomic.Int32
+}
+
+func (l *fakeAccountLeaser) LeaseFor(_ context.Context, email string, _ model.Group) (model.Lease, error) {
+	l.calls.Add(1)
+	return model.Lease{Email: email, AccessToken: "tok-" + email, Project: "proj-" + email}, nil
 }
