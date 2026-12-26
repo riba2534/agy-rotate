@@ -242,6 +242,8 @@ agy-rotate shim uninstall
 | `AGY_ROTATE_BOOTSTRAP_TOKEN` | 首次机器注册 token |
 | `AGY_ROTATE_SESSION_IDLE` | 会话租约空闲时间，默认 `30m` |
 | `AGY_ROTATE_ALLOWED_TARGETS` | 允许的 Cloud Code 主机列表 |
+| `AGY_ROTATE_UPSTREAM_PROXY` | 上游出网代理（`http`/`https`/`socks5`/`socks5h`，空值或 `direct` 直连） |
+| `AGY_ROTATE_FALLBACK_PROXY` | 备用上游出网代理（须与主代理同配，预写建连失败时回退） |
 
 ### 客户端环境变量
 
@@ -252,6 +254,8 @@ agy-rotate shim uninstall
 | `AGY_ROTATE_BYPASS` | 当前进程绕过代理 |
 | `AGY_ROTATE_ALLOW_LOGOUT` | 设为 `1` 时允许执行 `agy logout`，默认阻止 |
 | `AGY_ROTATE_SESSION_ID` | 为 shim 指定固定会话 ID |
+| `AGY_ROTATE_UPSTREAM_PROXY` | 客户端连接中心网关的上游代理（也可由 `client install --upstream-proxy` 持久化） |
+| `AGY_ROTATE_FALLBACK_PROXY` | 客户端连接中心网关的备用上游代理（须与主代理同配） |
 
 ## 命令行
 

@@ -8,7 +8,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 	"github.com/riba2534/agy-rotate/deploy"
 	"github.com/riba2534/agy-rotate/internal/certs"
 	"github.com/riba2534/agy-rotate/internal/client"
+	"github.com/riba2534/agy-rotate/internal/upstream"
 )
 
 func cmdClient(ctx context.Context, args []string) error {
@@ -31,7 +34,7 @@ func cmdClient(ctx context.Context, args []string) error {
 	case "uninstall":
 		return cmdClientUninstall(ctx)
 	case "status":
-		return cmdClientStatus(ctx)
+		return cmdClientStatus(ctx, args[1:])
 	default:
 		return fmt.Errorf("未知 client 操作 %q", args[0])
 	}
@@ -46,15 +49,28 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	real := fs.String("real", "", "原版 agy 路径")
 	dir := fs.String("dir", shimDir(), "shim 安装目录")
 	endpoint := fs.Bool("endpoint", false, "终端通过 CLOUD_CODE_URL 接入本地 agent，跳过 CA 安装")
+	upstreamProxy := fs.String("upstream-proxy", "", "连接中心网关的上游代理地址（写入客户端配置，支持 http/https/socks5/socks5h，direct 表示直连）")
+	fallbackProxy := fs.String("fallback-proxy", "", "连接中心网关的备用上游代理地址（写入客户端配置，direct 清除）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if strings.TrimSpace(*server) == "" {
+	*server = strings.TrimRight(strings.TrimSpace(*server), "/")
+	if *server == "" {
 		return errors.New("client install: 需要 --server")
 	}
-	if !strings.HasPrefix(*server, "https://") && !strings.HasPrefix(*server, "http://127.0.0.1") && !strings.HasPrefix(*server, "http://localhost") {
-		return errors.New("client install: 远程网关必须使用 HTTPS")
+	var persistedUpstream upstream.Config
+	if existingCfg, err := client.LoadConfig(); err == nil && sameGatewayServer(existingCfg.Server, *server) {
+		persistedUpstream = upstream.Config{Primary: existingCfg.UpstreamProxy, Fallback: existingCfg.FallbackProxy}
 	}
+	upstreamCfg := resolveUpstreamConfig(persistedUpstream, fs, *upstreamProxy, *fallbackProxy)
+	parsedUpstream, err := upstream.Parse(upstreamCfg)
+	if err != nil {
+		return fmt.Errorf("client install: 上游代理配置无效：%w", err)
+	}
+	if err := validateGatewayServerURL("client install", *server, parsedUpstream.Primary, parsedUpstream.Fallback); err != nil {
+		return err
+	}
+	hc := remoteHTTPClientFromParsed("client install", parsedUpstream)
 	if *stdin {
 		b, err := io.ReadAll(io.LimitReader(os.Stdin, 16<<10))
 		if err != nil {
@@ -77,13 +93,20 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 		MachineID    string `json:"machine_id"`
 		MachineToken string `json:"machine_token"`
 	}
-	if err := remoteRegister(ctx, *server, *token, *name, &out); err != nil {
+	if err := remoteRegister(ctx, hc, *server, *token, *name, &out); err != nil {
 		return err
 	}
 	if out.MachineID == "" || out.MachineToken == "" {
 		return errors.New("client install: 注册响应缺少 machine_id 或 machine_token")
 	}
-	if err := client.Save(client.Config{Server: *server, MachineID: out.MachineID, Name: *name}, out.MachineToken); err != nil {
+	savedCfg := client.Config{Server: *server, MachineID: out.MachineID, Name: *name}
+	if parsedUpstream.Primary != nil {
+		savedCfg.UpstreamProxy = parsedUpstream.Primary.String()
+		if parsedUpstream.Fallback != nil {
+			savedCfg.FallbackProxy = parsedUpstream.Fallback.String()
+		}
+	}
+	if err := client.Save(savedCfg, out.MachineToken); err != nil {
 		return err
 	}
 	mode := "direct"
@@ -155,14 +178,14 @@ func prepareClientCABundle(dir string) error {
 	return os.WriteFile(filepath.Join(dir, "ca-bundle.pem"), bundle, 0o600)
 }
 
-func remoteRegister(ctx context.Context, server, token, name string, out any) error {
+func remoteRegister(ctx context.Context, hc *http.Client, server, token, name string, out any) error {
 	b, _ := json.Marshal(map[string]string{"token": strings.TrimSpace(token), "name": strings.TrimSpace(name)})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+"/gateway/v1/register", bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := remoteHTTP.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("连接中心网关失败：%w", err)
 	}
@@ -192,17 +215,32 @@ func cmdClientUninstall(_ context.Context) error {
 	return nil
 }
 
-func cmdClientStatus(ctx context.Context) error {
+func cmdClientStatus(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("client status", flag.ContinueOnError)
+	upstreamProxy := fs.String("upstream-proxy", "", "连接中心网关的上游代理地址（支持 http/https/socks5/socks5h，direct 表示直连）")
+	fallbackProxy := fs.String("fallback-proxy", "", "连接中心网关的备用上游代理地址（direct 清除）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	cfg, token, err := client.Load()
 	if err != nil {
 		return fmt.Errorf("读取客户端配置：%w", err)
 	}
+	upstreamCfg := resolveUpstreamConfig(upstream.Config{Primary: cfg.UpstreamProxy, Fallback: cfg.FallbackProxy}, fs, *upstreamProxy, *fallbackProxy)
+	parsedUpstream, err := upstream.Parse(upstreamCfg)
+	if err != nil {
+		return fmt.Errorf("client status: 上游代理配置无效：%w", err)
+	}
+	if err := validateGatewayServerURL("client status", cfg.Server, parsedUpstream.Primary, parsedUpstream.Fallback); err != nil {
+		return err
+	}
+	hc := remoteHTTPClientFromParsed("client status", parsedUpstream)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.Server+"/gateway/v1/health", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := remoteHTTP.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
@@ -222,29 +260,69 @@ func cmdAgent(ctx context.Context, args []string) error {
 	session := fs.String("session", "", "会话 ID")
 	listen := fs.String("listen", "127.0.0.1:0", "本地监听地址")
 	caDir := fs.String("ca-dir", client.Dir(), "本地 CA 和客户端配置目录")
+	upstreamProxy := fs.String("upstream-proxy", "", "连接中心网关的上游代理地址（支持 http/https/socks5/socks5h，direct 表示直连）")
+	fallbackProxy := fs.String("fallback-proxy", "", "连接中心网关的备用上游代理地址（direct 清除）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, token, loadErr := client.Load()
-	if loadErr == nil {
-		if *server == "" {
+	cfg, cfgErr := client.LoadConfig()
+	*server = strings.TrimRight(strings.TrimSpace(*server), "/")
+	serverExplicit := *server != ""
+	var persistedUpstream upstream.Config
+	useDefaultToken := false
+	if cfgErr == nil {
+		if !serverExplicit {
 			*server = cfg.Server
+			useDefaultToken = true
+		} else if sameGatewayServer(*server, cfg.Server) {
+			useDefaultToken = true
 		}
-		if *tokenFile == "" {
-			*tokenFile = client.TokenPath()
+		if sameGatewayServer(*server, cfg.Server) {
+			persistedUpstream = upstream.Config{Primary: cfg.UpstreamProxy, Fallback: cfg.FallbackProxy}
 		}
 	}
-	if *tokenFile != "" {
-		if b, err := os.ReadFile(*tokenFile); err == nil {
+	var token string
+	tokenPath := strings.TrimSpace(*tokenFile)
+	if tokenPath != "" {
+		if b, err := os.ReadFile(tokenPath); err == nil {
+			token = strings.TrimSpace(string(b))
+		}
+	} else if useDefaultToken {
+		if b, err := os.ReadFile(client.TokenPath()); err == nil {
 			token = strings.TrimSpace(string(b))
 		}
 	}
 	if *server == "" || token == "" {
-		if loadErr != nil {
-			return fmt.Errorf("读取客户端配置：%w", loadErr)
+		if !serverExplicit && cfgErr != nil {
+			return fmt.Errorf("读取客户端配置：%w", cfgErr)
 		}
 		return errors.New("agent: 缺少 server 或 token")
 	}
+	listenAddr := normalizeAgentListen(*listen)
+	upstreamCfg := resolveUpstreamConfig(persistedUpstream, fs, *upstreamProxy, *fallbackProxy)
+	parsedUpstream, err := upstream.Parse(upstreamCfg, listenAddr)
+	if err != nil {
+		return fmt.Errorf("agent: 上游代理配置无效：%w", err)
+	}
+	if err := validateGatewayServerURL("agent", *server, parsedUpstream.Primary, parsedUpstream.Fallback); err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return err
+	}
+	lnStarted := false
+	defer func() {
+		if !lnStarted {
+			_ = ln.Close()
+		}
+	}()
+	// 绑定实际端口后把真实监听地址（如 :0 分配端口）纳入自回环避让集合。
+	parsedUpstream, err = upstream.Parse(upstreamCfg, listenAddr, ln.Addr().String())
+	if err != nil {
+		return fmt.Errorf("agent: 上游代理配置无效：%w", err)
+	}
+	agentHTTP := newAgentHTTPClient(parsedUpstream)
 	if *session == "" {
 		var err error
 		*session, err = client.NewSessionID()
@@ -252,14 +330,127 @@ func cmdAgent(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	a, err := client.NewAgent(client.AgentConfig{Server: *server, Token: token, Session: *session, Listen: *listen, CADir: *caDir})
+	a, err := client.NewAgent(client.AgentConfig{Server: *server, Token: token, Session: *session, Listen: ln.Addr().String(), CADir: *caDir, HTTP: agentHTTP})
 	if err != nil {
 		return err
 	}
-	return a.ListenAndServe(ctx)
+	lnStarted = true
+	return a.ServeListener(ctx, ln)
 }
 
-var remoteHTTP = &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: true}}
+func normalizeAgentListen(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "127.0.0.1:0"
+	}
+	return raw
+}
+
+func newAgentHTTPClient(parsed upstream.Parsed) *http.Client {
+	var tr http.RoundTripper = &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		ResponseHeaderTimeout: 10 * time.Minute,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	if parsed.Primary != nil {
+		tr = parsed.NewTransport(10 * time.Minute)
+	}
+	return &http.Client{
+		Timeout:       0,
+		Transport:     tr,
+		CheckRedirect: gatewayRedirectPolicy("agent", parsed.Primary, parsed.Fallback),
+	}
+}
+
+var remoteHTTP = &http.Client{
+	Timeout:       60 * time.Second,
+	Transport:     &http.Transport{Proxy: nil, ForceAttemptHTTP2: true},
+	CheckRedirect: gatewayRedirectPolicy("client", nil, nil),
+}
+
+func gatewayRedirectPolicy(cmd string, primary, fallback *url.URL) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		for _, prev := range via {
+			if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("拒绝从 HTTPS 降级重定向到明文 HTTP")
+			}
+		}
+		if err := validateGatewayServerURL(cmd, req.URL.String(), primary, fallback); err != nil {
+			return fmt.Errorf("拒绝不安全的网关重定向：%w", err)
+		}
+		return nil
+	}
+}
+
+func sameGatewayServer(a, b string) bool {
+	ca := canonicalGatewayServer(a)
+	return ca != "" && ca == canonicalGatewayServer(b)
+}
+
+func canonicalGatewayServer(raw string) string {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/")
+}
+
+// validateGatewayServerURL 校验中心网关地址：仅在直连或全部上游代理均指向字面回环 IP
+// （127.0.0.0/8 或 [::1]）时允许 http://localhost / http://127.0.0.1 / http://[::1]，
+// 经由非回环 IP 代理（含域名或 .localhost 代理）或访问远程网关时一律强制 HTTPS。
+func validateGatewayServerURL(cmd, raw string, primary, fallback *url.URL) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("%s: 无效的中心网关地址", cmd)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		hasNonLiteralLoopbackProxy := (primary != nil && !upstream.IsLiteralLoopbackURL(primary)) || (fallback != nil && !upstream.IsLiteralLoopbackURL(fallback))
+		if hasNonLiteralLoopbackProxy {
+			return fmt.Errorf("%s: 经由非本机回环 IP 上游代理访问中心网关时必须使用 HTTPS", cmd)
+		}
+		if !upstream.IsLiteralLoopbackURL(u) && !strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), "localhost") {
+			return fmt.Errorf("%s: 远程网关必须使用 HTTPS", cmd)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s: 远程网关必须使用 HTTPS", cmd)
+	}
+}
+
+func remoteHTTPClientFromParsed(cmd string, parsed upstream.Parsed) *http.Client {
+	if parsed.Primary == nil {
+		return remoteHTTP
+	}
+	hc := parsed.NewHTTPClient(60 * time.Second)
+	hc.CheckRedirect = gatewayRedirectPolicy(cmd, parsed.Primary, parsed.Fallback)
+	return hc
+}
+
+func remoteHTTPClient(cfg upstream.Config) (*http.Client, error) {
+	parsed, err := upstream.Parse(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("上游代理配置无效：%w", err)
+	}
+	return remoteHTTPClientFromParsed("client", parsed), nil
+}
 
 func trustClientCA(path string) error {
 	switch runtime.GOOS {
