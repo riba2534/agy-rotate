@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/riba2534/agy-rotate/internal/lease"
 	"github.com/riba2534/agy-rotate/internal/model"
@@ -84,4 +85,84 @@ func TestAdminReleaseClearsActiveLease(t *testing.T) {
 	h = AdminHandler(AdminConfig{Registry: st, Settings: st})
 	release()
 	active(0)
+}
+
+func TestAdminDeleteMachineClearsActiveLeases(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	for _, m := range []model.Machine{
+		{ID: "m1", Name: "one", TokenHash: "h1", TokenPrefix: "p1", Enabled: true, CreatedAt: now},
+		{ID: "m2", Name: "two", TokenHash: "h2", TokenPrefix: "p2", Enabled: true, CreatedAt: now},
+	} {
+		if err := st.CreateMachine(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rot := &sequenceRotator{emails: []string{
+		"a@example.com", "b@example.com", "c@example.com",
+		"d@example.com", "e@example.com", "f@example.com",
+	}}
+	sessions, err := lease.New(lease.Config{Base: rot, Accounts: rot, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1s1 := lease.WithIdentity(context.Background(), lease.Identity{MachineID: "m1", SessionID: "s1"})
+	m1s2 := lease.WithIdentity(context.Background(), lease.Identity{MachineID: "m1", SessionID: "s2"})
+	m2s1 := lease.WithIdentity(context.Background(), lease.Identity{MachineID: "m2", SessionID: "s1"})
+
+	pick := func(ctx context.Context, g model.Group, want string) {
+		t.Helper()
+		l, err := sessions.Pick(ctx, g, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Email != want {
+			t.Fatalf("选中 %s，应为 %s", l.Email, want)
+		}
+	}
+
+	pick(m1s1, model.GroupGemini, "a@example.com")
+	pick(m1s2, model.Group3P, "b@example.com")
+	pick(m2s1, model.GroupGemini, "c@example.com")
+
+	h := AdminHandler(AdminConfig{Registry: st, Settings: st, Sessions: sessions})
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/admin/machines/m1", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("删除机器状态码 = %d body=%s", rr.Code, rr.Body)
+	}
+
+	items, err := st.ListGatewaySessions(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].MachineID != "m2" {
+		t.Fatalf("数据库应只剩 m2 会话，got=%+v", items)
+	}
+
+	// m2 仍保留原租约，m1 内存租约已清空并触发重选。
+	pick(m2s1, model.GroupGemini, "c@example.com")
+	pick(m1s1, model.GroupGemini, "d@example.com")
+	pick(m1s2, model.Group3P, "e@example.com")
+
+	// 再次删除已不存在的机器仍应返回 404 且清掉残留内存租约。
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/admin/machines/m1", nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("重复删除状态码 = %d，期望 404", rr.Code)
+	}
+	pick(m1s1, model.GroupGemini, "f@example.com")
+
+	// Sessions 为 nil 时删除机器同样正常工作。
+	hNil := AdminHandler(AdminConfig{Registry: st, Settings: st})
+	rr = httptest.NewRecorder()
+	hNil.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "/api/admin/machines/m2", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("Sessions 为 nil 时删除状态码 = %d body=%s", rr.Code, rr.Body)
+	}
 }

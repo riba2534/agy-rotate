@@ -25,6 +25,7 @@ type AdminRegistry interface {
 // SessionReleaser 释放内存里的会话租约，*lease.Scheduler 已实现。
 type SessionReleaser interface {
 	Release(machineID, sessionID string, group model.Group)
+	ReleaseMachine(machineID string)
 }
 
 // AdminConfig 由 web.Config.GatewayAdmin 注入。它不负责认证，外层 web 负责认证和 CSRF。
@@ -64,7 +65,11 @@ func AdminHandler(cfg AdminConfig) http.Handler {
 			writeAdminError(w, http.StatusNotImplemented, "machine registry unavailable")
 			return
 		}
-		err := cfg.Registry.DeleteMachine(r.Context(), r.PathValue("id"))
+		id := r.PathValue("id")
+		err := cfg.Registry.DeleteMachine(r.Context(), id)
+		if (err == nil || errors.Is(err, model.ErrNotFound)) && cfg.Sessions != nil {
+			cfg.Sessions.ReleaseMachine(id)
+		}
 		writeAdminJSON(w, map[string]bool{"ok": err == nil}, err)
 	})
 	mux.HandleFunc("GET /api/admin/sessions", func(w http.ResponseWriter, r *http.Request) {

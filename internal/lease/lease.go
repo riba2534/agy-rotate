@@ -213,6 +213,20 @@ func (s *Scheduler) Release(machineID, sessionID string, group model.Group) {
 	s.releaseKey(key{machine: machineID, session: sessionID, group: group}, "", s.now())
 }
 
+// ReleaseMachine 立即清除该机器在内存中的全部会话租约。
+func (s *Scheduler) ReleaseMachine(machineID string) {
+	if machineID == "" {
+		return
+	}
+	s.mu.Lock()
+	for k := range s.entries {
+		if k.machine == machineID {
+			delete(s.entries, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *Scheduler) touch(id Identity, group model.Group, e entry, now time.Time) {
 	k := key{machine: id.MachineID, session: id.SessionID, group: group}
 	s.mu.Lock()
