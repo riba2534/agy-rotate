@@ -79,6 +79,10 @@ func (a *Agent) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return a.ServeListener(ctx, ln)
+}
+
+func (a *Agent) ServeListener(ctx context.Context, ln net.Listener) error {
 	// The first line is intentionally machine-readable for the shim.
 	fmt.Printf("AGY_ROTATE_AGENT_LISTEN=%s\n", ln.Addr().String())
 	return a.serve(ctx, ln)
