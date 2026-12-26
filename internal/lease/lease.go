@@ -34,6 +34,11 @@ type AccountLeaser interface {
 	LeaseFor(context.Context, string, model.Group) (model.Lease, error)
 }
 
+// SessionPicker 是可选的按活跃会话负载选号接口，*pool.Pool 已实现。
+type SessionPicker interface {
+	PickForSession(ctx context.Context, group model.Group, exclude []string, active map[string]int) (model.Lease, error)
+}
+
 // SessionStore 是可选的远程会话持久化接口。持久化失败不会阻断请求。
 type SessionStore interface {
 	GetGatewaySession(context.Context, string, string, model.Group) (model.GatewaySession, error)
@@ -56,6 +61,7 @@ type key struct {
 }
 
 type entry struct {
+	gen        uint64
 	email      string
 	createdAt  time.Time
 	lastSeenAt time.Time
@@ -71,6 +77,7 @@ type Scheduler struct {
 	now      func() time.Time
 	log      *slog.Logger
 	mu       sync.Mutex
+	nextGen  uint64
 	entries  map[key]entry
 }
 
@@ -89,6 +96,9 @@ func New(cfg Config) (*Scheduler, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
+	if cfg.Accounts == nil {
+		cfg.Accounts, _ = cfg.Base.(AccountLeaser)
+	}
 	return &Scheduler{base: cfg.Base, accounts: cfg.Accounts, store: cfg.Store, idle: cfg.Idle,
 		now: cfg.Now, log: cfg.Log, entries: make(map[key]entry)}, nil
 }
@@ -105,66 +115,88 @@ func (s *Scheduler) Pick(ctx context.Context, group model.Group, exclude []strin
 		}
 		return l, err
 	}
-	now := s.now()
 	k := key{machine: id.MachineID, session: id.SessionID, group: group}
-	excluded := make(map[string]struct{}, len(exclude))
+	excluded := make(map[string]bool, len(exclude))
 	for _, e := range exclude {
-		excluded[e] = struct{}{}
+		excluded[e] = true
 	}
 
-	s.mu.Lock()
-	s.expireLocked(now)
-	e, has := s.entries[k]
-	if has {
-		// 先续期再取令牌：取令牌较慢时，别的会话触发的过期清理不能把它删掉。
-		e.lastSeenAt = now
-		s.entries[k] = e
-	}
-	s.mu.Unlock()
-	if has {
-		if _, skip := excluded[e.email]; !skip && s.accounts != nil {
+	retried := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return model.Lease{}, err
+		}
+		now := s.now()
+		s.mu.Lock()
+		s.expireLocked(now)
+		e, has := s.entries[k]
+		if has {
+			// 先续期再取令牌：取令牌较慢时，别的会话触发的过期清理不能把它删掉。
+			if now.After(e.lastSeenAt) {
+				e.lastSeenAt = now
+			}
+			s.entries[k] = e
+		}
+		s.mu.Unlock()
+		skip := has && excluded[e.email]
+		if has && !skip && s.accounts != nil {
 			l, err := s.accounts.LeaseFor(ctx, e.email, group)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return model.Lease{}, ctxErr
 			}
+			now = s.now()
 			if err == nil {
-				s.touch(id, group, e, now)
+				if s.touchOrReplaced(id, group, e, now, excluded) {
+					continue
+				}
 				return l, nil
 			}
-			s.releaseKey(k, e.email, now)
-		} else if _, skip := excluded[e.email]; !skip {
-			// 没有指定账号接口时仍尝试基础池，避免破坏自定义 Rotator。
-			l, err := s.base.Pick(ctx, group, exclude)
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return model.Lease{}, ctxErr
-			}
-			if err == nil && l.Email == e.email {
-				s.touch(id, group, e, now)
-				return l, nil
-			}
-			s.releaseKey(k, e.email, now)
+			s.releaseGen(k, e.gen, now)
 		}
-	}
 
-	l, err := s.base.Pick(ctx, group, exclude)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return model.Lease{}, ctxErr
+		l, err := s.pickNew(ctx, k, group, exclude)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return model.Lease{}, ctxErr
+		}
+		if err != nil {
+			if !retried && has && !skip && s.accounts == nil {
+				retried = true
+				s.releaseGen(k, e.gen, s.now())
+				continue
+			}
+			return model.Lease{}, err
+		}
+		if has && !skip && s.accounts == nil && l.Email == e.email {
+			s.touch(id, group, e, s.now())
+			return l, nil
+		}
+		now = s.now()
+		s.mu.Lock()
+		s.expireLocked(now)
+		cur, exists := s.entries[k]
+		if exists && cur.email == l.Email {
+			if now.After(cur.lastSeenAt) {
+				cur.lastSeenAt = now
+			}
+			cur.requests++
+			e = cur
+			s.entries[k] = e
+			s.mu.Unlock()
+			s.persist(id, group, e, false)
+			return l, nil
+		}
+		if exists && s.accounts != nil && !excluded[cur.email] {
+			// 并发请求已先建立其他绑定，丢弃陈旧候选并回到循环首部通过 LeaseFor 复用现行绑定。
+			s.mu.Unlock()
+			continue
+		}
+		s.nextGen++
+		e = entry{gen: s.nextGen, email: l.Email, createdAt: now, lastSeenAt: now, requests: 1}
+		s.entries[k] = e
+		s.mu.Unlock()
+		s.persist(id, group, e, false)
+		return l, nil
 	}
-	if err != nil {
-		return model.Lease{}, err
-	}
-	s.mu.Lock()
-	if cur, exists := s.entries[k]; exists && cur.email == l.Email {
-		cur.lastSeenAt = now
-		cur.requests++
-		e = cur
-	} else {
-		e = entry{email: l.Email, createdAt: now, lastSeenAt: now, requests: 1}
-	}
-	s.entries[k] = e
-	s.mu.Unlock()
-	s.persist(id, group, e, false)
-	return l, nil
 }
 
 func (s *Scheduler) Token(ctx context.Context, email string, force bool) (string, error) {
@@ -194,7 +226,9 @@ func (s *Scheduler) Report(ctx context.Context, at model.Attempt) bool {
 		e, exists := s.entries[k]
 		updated := exists && e.email == at.Email
 		if updated {
-			e.lastSeenAt = now
+			if now.After(e.lastSeenAt) {
+				e.lastSeenAt = now
+			}
 			s.entries[k] = e
 		}
 		s.mu.Unlock()
@@ -216,23 +250,26 @@ func (s *Scheduler) Release(machineID, sessionID string, group model.Group) {
 func (s *Scheduler) touch(id Identity, group model.Group, e entry, now time.Time) {
 	k := key{machine: id.MachineID, session: id.SessionID, group: group}
 	s.mu.Lock()
-	cur, exists := s.entries[k]
-	if !exists || cur.email != e.email {
-		s.mu.Unlock()
-		return
-	}
-	cur.lastSeenAt = now
-	cur.requests++
-	s.entries[k] = cur
+	cur, ok := s.touchLocked(k, e, now)
 	s.mu.Unlock()
-	s.persist(id, group, cur, false)
+	if ok {
+		s.persist(id, group, cur, false)
+	}
 }
 
 // releaseKey 释放指定租约；email 非空时仅在当前绑定仍是该账号时才删除，避免延迟失败误删新绑定。
 func (s *Scheduler) releaseKey(k key, email string, now time.Time) {
+	s.releaseIf(k, now, func(cur entry) bool { return email == "" || cur.email == email })
+}
+
+func (s *Scheduler) releaseGen(k key, gen uint64, now time.Time) {
+	s.releaseIf(k, now, func(cur entry) bool { return cur.gen == gen })
+}
+
+func (s *Scheduler) releaseIf(k key, now time.Time, match func(entry) bool) {
 	s.mu.Lock()
 	cur, ok := s.entries[k]
-	released := ok && (email == "" || cur.email == email)
+	released := ok && match(cur)
 	if released {
 		delete(s.entries, k)
 	}
@@ -264,4 +301,56 @@ func (s *Scheduler) persist(id Identity, group model.Group, e entry, released bo
 	if err := s.store.UpsertGatewaySession(context.Background(), g); err != nil {
 		s.log.Warn("lease: 持久化会话失败", "machine", id.MachineID, "err", err)
 	}
+}
+
+func (s *Scheduler) pickNew(ctx context.Context, self key, group model.Group, exclude []string) (model.Lease, error) {
+	picker, ok := s.base.(SessionPicker)
+	if !ok {
+		return s.base.Pick(ctx, group, exclude)
+	}
+	now := s.now()
+	s.mu.Lock()
+	s.expireLocked(now)
+	active := s.activeCountsLocked(group, self)
+	s.mu.Unlock()
+	return picker.PickForSession(ctx, group, exclude, active)
+}
+
+func (s *Scheduler) activeCountsLocked(group model.Group, self key) map[string]int {
+	counts := make(map[string]int)
+	for k, e := range s.entries {
+		if k.group == group && k != self {
+			counts[e.email]++
+		}
+	}
+	return counts
+}
+
+func (s *Scheduler) touchOrReplaced(id Identity, group model.Group, e entry, now time.Time, excluded map[string]bool) bool {
+	k := key{machine: id.MachineID, session: id.SessionID, group: group}
+	s.mu.Lock()
+	cur, ok := s.touchLocked(k, e, now)
+	if ok {
+		s.mu.Unlock()
+		s.persist(id, group, cur, false)
+		return false
+	}
+	s.expireLocked(now)
+	existing, exists := s.entries[k]
+	replaced := exists && existing.gen != e.gen && !excluded[existing.email]
+	s.mu.Unlock()
+	return replaced
+}
+
+func (s *Scheduler) touchLocked(k key, e entry, now time.Time) (entry, bool) {
+	cur, exists := s.entries[k]
+	if !exists || cur.gen != e.gen {
+		return entry{}, false
+	}
+	if now.After(cur.lastSeenAt) {
+		cur.lastSeenAt = now
+	}
+	cur.requests++
+	s.entries[k] = cur
+	return cur, true
 }
