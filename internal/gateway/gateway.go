@@ -62,6 +62,7 @@ type Config struct {
 	MaxBody        int64
 	SessionIdle    time.Duration
 	PublicEnabled  bool
+	RiskyCompat    bool                                                              // 透传给代理的有风险兼容开关，默认 false
 	Dial           func(ctx context.Context, network, addr string) (net.Conn, error) // 转发和隧道连接上游用，默认直连
 	Log            *slog.Logger
 }
@@ -131,7 +132,7 @@ func New(cfg Config) (*Gateway, error) {
 		log:       cfg.Log,
 		dial:      cfg.Dial,
 		registrar: registrar,
-		proxy:     proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Dial: cfg.Dial, Log: cfg.Log}),
+		proxy:     proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, RiskyCompat: cfg.RiskyCompat, Dial: cfg.Dial, Log: cfg.Log}),
 	}, nil
 }
 

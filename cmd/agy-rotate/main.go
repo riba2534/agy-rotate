@@ -181,11 +181,15 @@ func cmdServe(ctx context.Context, args []string) error {
 	proxyAddr := fs.String("proxy-addr", envOr("AGY_ROTATE_PROXY_ADDR", fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)), "agy 连接代理用的地址（只用于页面说明）")
 	_ = fs.Parse(args)
 	remoteEnabled := envBool("AGY_ROTATE_REMOTE_ENABLED", false)
+	riskyCompat := envBool("AGY_ROTATE_RISKY_COMPAT", false)
 	sessionIdle := envDuration("AGY_ROTATE_SESSION_IDLE", 30*time.Minute)
 	allowedTargets := envCSV("AGY_ROTATE_ALLOWED_TARGETS", certs.DailyHost)
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
+	if riskyCompat {
+		log.Warn("已启用有风险兼容模式（AGY_ROTATE_RISKY_COMPAT）：账号资格检查受限时将复用池内其他可用凭据，风险由使用者自担")
+	}
 
 	dial, err := upstream.Dialer(os.Getenv("AGY_ROTATE_UPSTREAM_PROXY"))
 	if err != nil {
@@ -270,6 +274,7 @@ func cmdServe(ctx context.Context, args []string) error {
 			AllowedHosts:   allowedTargets,
 			SessionIdle:    sessionIdle,
 			PublicEnabled:  true,
+			RiskyCompat:    riskyCompat,
 			Dial:           dial,
 			Log:            log,
 		})
@@ -281,7 +286,7 @@ func cmdServe(ctx context.Context, args []string) error {
 
 	proxySrv := &http.Server{
 		Addr:              *proxyListen,
-		Handler:           proxy.New(proxy.Config{Rotator: p, CA: ca, Dial: dial, Log: log}),
+		Handler:           proxy.New(proxy.Config{Rotator: p, CA: ca, RiskyCompat: riskyCompat, Dial: dial, Log: log}),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 	}

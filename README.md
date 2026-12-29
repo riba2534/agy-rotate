@@ -243,6 +243,7 @@ agy-rotate shim uninstall
 | `AGY_ROTATE_SESSION_IDLE` | 会话租约空闲时间，默认 `30m` |
 | `AGY_ROTATE_ALLOWED_TARGETS` | 允许的 Cloud Code 主机列表 |
 | `AGY_ROTATE_UPSTREAM_PROXY` | 访问 Google 用的 HTTP 代理，默认直连，见[配置参考](docs/configuration.md#上游代理) |
+| `AGY_ROTATE_RISKY_COMPAT` | 设为 `true` 时开启有风险兼容模式，默认 `false`，见[配置参考](docs/configuration.md#有风险兼容模式) |
 
 ### 客户端环境变量
 

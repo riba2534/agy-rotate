@@ -146,19 +146,45 @@ func gunzip(b []byte, limit int64) ([]byte, error) {
 // run 按契约循环：选号 → 发送 → 按结果换号重放或把响应写回下游。
 func (c *call) run(w http.ResponseWriter) {
 	ctx := c.r.Context()
+	rs, tried, err := c.initRiskyCompat(ctx)
+	if err != nil {
+		return
+	}
+	defer rs.close()
 	var (
-		tried   []string
-		last    *failure            // 最近一次非 2xx 上游响应
-		no429   = map[string]bool{} // 返回过无等待提示 429 的账号
-		netErrs int
+		last       *failure            // 最近一次非 2xx 上游响应
+		no429      = map[string]bool{} // 返回过无等待提示 429 的账号
+		netErrs    int
+		lastNetErr bool
 	)
+	writeBuffered := func(b *bufferedResponse) {
+		rs.close()
+		if err := b.writeTo(w); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
 	for try := 1; ; try++ {
-		lease, err := c.p.cfg.Rotator.Pick(ctx, c.group, tried)
+		attemptCtx, disarmAttempt, cancelAttempt := rs.attemptCtx(ctx)
+		attemptPickCtx := model.WithExistingPickBudget(attemptCtx, rs.budget)
+		lease, err := c.p.cfg.Rotator.Pick(attemptPickCtx, c.group, tried)
 		if err != nil {
+			probeTimedOut := attemptCtx.Err() != nil && ctx.Err() == nil
+			cancelAttempt()
+			if ctx.Err() == nil && !probeTimedOut && try == 1 && rs.usedCachedSkip && !rs.directFallback && last == nil && rs.firstIneligible == nil && !lastNetErr && errors.Is(err, model.ErrNoAccount) {
+				// 池内所有可用号都在短期跳过缓存里时，回退直连当前号一次并到此为止，避免误返 503 或遍历整池。
+				rs.enterDirectFallback(&tried)
+				try--
+				continue
+			}
+			rs.close()
 			switch {
 			case ctx.Err() != nil:
+			case rs.firstIneligible != nil:
+				writeBuffered(rs.firstIneligible)
 			case last != nil:
 				last.writeTo(w)
+			case (rs.usedCachedSkip || rs.directFallback) && lastNetErr && errors.Is(err, model.ErrNoAccount):
+				writeError(w, http.StatusBadGateway, "UNAVAILABLE", "agy-rotate: 上游网络错误")
 			case errors.Is(err, model.ErrNoAccount):
 				writeError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "agy-rotate: 没有可用账号")
 			default:
@@ -167,17 +193,48 @@ func (c *call) run(w http.ResponseWriter) {
 			}
 			return
 		}
+		if rs.enabled && rs.expectedPrefer != "" && rs.releaseDisc == nil && lease.Email != rs.expectedPrefer {
+			// 原先确认可用的 preferredClean 已不可选（例如被停用/删除），发上游请求前先清失效提示并获取发现锁再重选，
+			// 避免多个并发请求无锁同时探测下一个未确认候选号。
+			c.p.clearPreferredClean(rs.expectedPrefer)
+			rs.expectedPrefer = ""
+			cancelAttempt()
+			if rs.allowFallback && !rs.directFallback {
+				proceed, canceled := rs.ensureDiscoveryBeforeRetry(ctx, c.p, &tried)
+				if canceled {
+					return
+				}
+				if proceed {
+					try--
+					continue
+				}
+			}
+			// 已处于冷却、等待发现超时或 directFallback：统一退化为单次无排除直连，清掉过期提示与排除项。
+			rs.enterDirectFallback(&tried)
+			try--
+			continue
+		}
 
 		a := model.Attempt{Email: lease.Email, Group: c.group, Model: c.modelID, Method: c.method, Via: c.via, Try: try}
 		start := time.Now()
-		resp, err := c.do(ctx, lease, try)
+		resp, err := c.do(attemptPickCtx, lease, try)
 		var f *failure
 		if err == nil && (resp.StatusCode < 200 || resp.StatusCode > 299) {
-			f = readFailure(resp)
+			if rs.releaseDisc != nil {
+				stopRead := context.AfterFunc(attemptCtx, func() { resp.Body.Close() })
+				f = readFailure(resp)
+				if !stopRead() && f.readErr == nil && attemptCtx.Err() != nil {
+					f.readErr = attemptCtx.Err()
+				}
+			} else {
+				f = readFailure(resp)
+			}
 		}
 		a.Duration = time.Since(start)
 
 		if err != nil {
+			probeTimedOut := attemptCtx.Err() != nil && ctx.Err() == nil
+			cancelAttempt()
 			if ctx.Err() != nil { // 下游已断开，不算账号的失败
 				a.Err = "下游已断开"
 				c.logAttempt(a)
@@ -186,8 +243,33 @@ func (c *call) run(w http.ResponseWriter) {
 			a.Err = err.Error()
 			c.logAttempt(a)
 			netErrs++
+			lastNetErr = true
+			if rs.enabled {
+				c.p.clearPreferredClean(lease.Email)
+				if probeTimedOut {
+					rs.allowFallback = false
+				}
+				if c.report(ctx, a) && netErrs <= maxNetRetries && rs.canHop(try, c.p.cfg.MaxTries) {
+					proceed, canceled := rs.ensureDiscoveryBeforeRetry(ctx, c.p, &tried)
+					if canceled {
+						return
+					}
+					if proceed && rs.canHop(try, c.p.cfg.MaxTries) {
+						rs.hops++
+						mergeTried(&tried, []string{lease.Email})
+						continue
+					}
+				}
+				if rs.firstIneligible != nil {
+					writeBuffered(rs.firstIneligible)
+					return
+				}
+				rs.close()
+				writeError(w, http.StatusBadGateway, "UNAVAILABLE", "agy-rotate: 上游网络错误")
+				return
+			}
 			if c.report(ctx, a) && netErrs <= maxNetRetries && try < c.p.cfg.MaxTries {
-				tried = append(tried, lease.Email)
+				mergeTried(&tried, []string{lease.Email})
 				continue
 			}
 			writeError(w, http.StatusBadGateway, "UNAVAILABLE", "agy-rotate: 上游网络错误")
@@ -196,7 +278,22 @@ func (c *call) run(w http.ResponseWriter) {
 
 		a.Status, a.Header = resp.StatusCode, resp.Header
 		if f == nil {
+			if rs.enabled && resp.StatusCode == http.StatusOK {
+				action := c.handleLoadCodeAssist200(ctx, attemptCtx, disarmAttempt, w, &rs, resp, a, start, try, &netErrs, &tried)
+				switch action {
+				case risky200Done:
+					cancelAttempt()
+					return
+				case risky200Continue:
+					cancelAttempt()
+					continue
+				}
+			} else {
+				disarmAttempt()
+				rs.close()
+			}
 			err := stream(w, resp)
+			cancelAttempt()
 			a.Duration = time.Since(start)
 			if err != nil {
 				a.Err = err.Error()
@@ -209,6 +306,8 @@ func (c *call) run(w http.ResponseWriter) {
 			}
 			return
 		}
+		probeTimedOut := attemptCtx.Err() != nil && ctx.Err() == nil
+		cancelAttempt()
 
 		if f.readErr != nil {
 			if ctx.Err() != nil { // 读取错误体期间下游已断开，不算账号的失败
@@ -225,11 +324,48 @@ func (c *call) run(w http.ResponseWriter) {
 			no429[lease.Email] = true
 		}
 		last = f
+		if rs.enabled {
+			c.p.clearPreferredClean(lease.Email)
+			// 有风险兼容模式下，可归类或无法完整检查的 403（人工验证/封禁）一律立即透传，绝不掩盖。
+			if a.Status == http.StatusForbidden && isActionableOrUninspectable403(f, a.Body) {
+				rs.close()
+				f.writeTo(w)
+				return
+			}
+			if probeTimedOut {
+				rs.allowFallback = false
+			}
+			if !switchAccount || len(no429) >= 2 || !rs.canHop(try, c.p.cfg.MaxTries) {
+				if rs.firstIneligible != nil {
+					writeBuffered(rs.firstIneligible)
+					return
+				}
+				rs.close()
+				f.writeTo(w)
+				return
+			}
+			proceed, canceled := rs.ensureDiscoveryBeforeRetry(ctx, c.p, &tried)
+			if canceled {
+				return
+			}
+			if !proceed || !rs.canHop(try, c.p.cfg.MaxTries) {
+				if rs.firstIneligible != nil {
+					writeBuffered(rs.firstIneligible)
+					return
+				}
+				rs.close()
+				f.writeTo(w)
+				return
+			}
+			rs.hops++
+			mergeTried(&tried, []string{lease.Email})
+			continue
+		}
 		if !switchAccount || try >= c.p.cfg.MaxTries || len(no429) >= 2 {
 			f.writeTo(w)
 			return
 		}
-		tried = append(tried, lease.Email)
+		mergeTried(&tried, []string{lease.Email})
 	}
 }
 

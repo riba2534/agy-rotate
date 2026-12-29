@@ -20,6 +20,10 @@ func (p *Pool) Pick(ctx context.Context, group model.Group, exclude []string) (m
 	for _, e := range exclude {
 		skip[e] = true
 	}
+	budget := model.PickBudgetFrom(ctx)
+	if budget != nil {
+		budget.ApplySkipped(skip)
+	}
 	var tempErr error // 最近一次取令牌的临时错误；出现后本次 Pick 不再改动 current
 	for {
 		if err := ctx.Err(); err != nil {
@@ -29,7 +33,7 @@ func (p *Pool) Pick(ctx context.Context, group model.Group, exclude []string) (m
 		p.mu.Lock()
 		var email, detail string
 		if group == "" {
-			email = p.chooseAny(skip)
+			email = p.chooseAny(skip, budget, now)
 		} else {
 			email, detail = p.choose(group, skip, tempErr == nil, now)
 		}
@@ -68,7 +72,8 @@ func (p *Pool) Pick(ctx context.Context, group model.Group, exclude []string) (m
 			skip[email] = true
 			continue
 		}
-		// 账号问题已由 Token 改了状态；临时错误只在本次跳过该号
+		// 账号问题已由 Token 改了状态；临时错误只在本次跳过该号。
+		// 刷新预算耗尽时仍继续循环，让 chooseAny 挑选已有有效缓存令牌的账号。
 		skip[email] = true
 		if _, ok := model.StatusForError(err); !ok {
 			tempErr = err
@@ -119,17 +124,45 @@ func (p *Pool) eligible(email string, g model.Group, skip map[string]bool, now t
 
 // chooseAny 为非推理请求选号，调用方持有 p.mu。非推理请求不消耗分组额度，只要求账号本身可用，
 // 不看额度和冷却：优先 current[gemini]，否则取邮箱最小的候选；不改动 current。
-func (p *Pool) chooseAny(skip map[string]bool) string {
-	if cur := p.current[model.GroupGemini]; p.blocked(cur, skip) == "" {
-		return cur
+// 当附带 PickBudget 时：支持优先已确认可用号、缓存饱和游标顺延，且预算耗尽后仅选已有有效缓存令牌的账号。
+func (p *Pool) chooseAny(skip map[string]bool, budget *model.PickBudget, now time.Time) string {
+	cachedOnly := budget != nil && budget.Exhausted()
+	okCandidate := func(email string) bool {
+		if email == "" || p.blocked(email, skip) != "" {
+			return false
+		}
+		if !cachedOnly {
+			return true
+		}
+		a := p.accounts[email]
+		return a.AccessToken != "" && a.AccessExpiry.Sub(now) > tokenMinTTL
 	}
-	best := ""
+	var cursor, prefer string
+	if budget != nil {
+		cursor, prefer = budget.Hints()
+	}
+	if okCandidate(prefer) {
+		return prefer
+	}
+	if cursor == "" && okCandidate(p.current[model.GroupGemini]) {
+		return p.current[model.GroupGemini]
+	}
+	bestAfter, bestAny := "", ""
 	for email := range p.accounts {
-		if p.blocked(email, skip) == "" && (best == "" || email < best) {
-			best = email
+		if !okCandidate(email) {
+			continue
+		}
+		if cursor != "" && email > cursor && (bestAfter == "" || email < bestAfter) {
+			bestAfter = email
+		}
+		if bestAny == "" || email < bestAny {
+			bestAny = email
 		}
 	}
-	return best
+	if bestAfter != "" {
+		return bestAfter
+	}
+	return bestAny
 }
 
 // choose 为分组 g 选号，调用方持有 p.mu。commit 为 true 时，选中的不是当前账号就切换 current[g]
@@ -189,15 +222,58 @@ func (p *Pool) Token(ctx context.Context, email string, force bool) (string, err
 	} else if tok, ok, err := p.cachedToken(email); err != nil || ok {
 		return tok, err
 	}
-	return p.tokens.do(ctx, key, func(ctx context.Context) (string, error) {
-		if !force {
-			// 上一轮刷新可能刚结束，避免重复刷新
-			if tok, ok, err := p.cachedToken(email); err != nil || ok {
-				return tok, err
+	budget := model.PickBudgetFrom(ctx)
+	if budget != nil && budget.Exhausted() {
+		return "", model.ErrRefreshBudgetExhausted
+	}
+	runRefresh := func(rctx context.Context) (string, error) {
+		return p.tokens.do(rctx, key, func(ctx context.Context) (string, error) {
+			if !force {
+				// 上一轮刷新可能刚结束，避免重复刷新
+				if tok, ok, err := p.cachedToken(email); err != nil || ok {
+					return tok, err
+				}
 			}
+			return p.refreshToken(ctx, email)
+		})
+	}
+	var (
+		tok string
+		err error
+	)
+	if budget != nil {
+		// 发现探测带预算与短超时：即使本请求是 flight 领航者，ctx 超时时也立即停止等待；
+		// 后台任务纳入 p.tasks，确保 Pool.shutdown 等待刷新落盘后再关闭 Store，避免丢失轮换后的 refresh_token。
+		type res struct {
+			tok string
+			err error
 		}
-		return p.refreshToken(ctx, email)
-	})
+		ch := make(chan res, 1)
+		p.taskMu.Lock()
+		if p.ctx.Err() != nil {
+			p.taskMu.Unlock()
+			return "", p.ctx.Err()
+		}
+		p.tasks.Go(func() {
+			t, e := runRefresh(ctx)
+			ch <- res{t, e}
+		})
+		p.taskMu.Unlock()
+		select {
+		case r := <-ch:
+			tok, err = r.tok, r.err
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	} else {
+		tok, err = runRefresh(ctx)
+	}
+	if err != nil && budget != nil && ctx.Err() == nil {
+		if _, classified := model.StatusForError(err); !classified {
+			budget.RecordTempFailure(email)
+		}
+	}
+	return tok, err
 }
 
 func (p *Pool) cachedToken(email string) (string, bool, error) {

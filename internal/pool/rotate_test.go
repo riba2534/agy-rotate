@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -911,4 +912,200 @@ func TestSchedulerQuotaRefreshEligibility(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPickBudgetBoundsDiscoveryRefreshes(t *testing.T) {
+	// 1. 单次 Pick 最多触发 budget 上限次数的临时刷新失败，不遍历整池。
+	t.Run("single_pick_caps_refresh_failures", func(t *testing.T) {
+		var accounts []model.Account
+		for i := range 6 {
+			a := acct(fmt.Sprintf("f%d@x", i+1), pro(1, 1))
+			a.AccessToken = ""
+			a.AccessExpiry = time.Time{}
+			accounts = append(accounts, a)
+		}
+		e := newEnv(t, accounts)
+		e.api.set(func(f *fakeAPI) {
+			for i := range 6 {
+				f.refreshErr[fmt.Sprintf("f%d@x", i+1)] = errors.New("temporary network timeout")
+			}
+		})
+		ctx := model.WithPickBudget(context.Background(), 3, "", "")
+		if _, err := e.p.Pick(ctx, "", nil); err == nil {
+			t.Fatal("预期耗尽预算后返回错误")
+		}
+		total := 0
+		for i := range 6 {
+			total += e.api.refreshCount(fmt.Sprintf("f%d@x", i+1))
+		}
+		eq(t, "单次 Pick 刷新失败次数受预算限制", total, 3)
+	})
+
+	// 2. 同一请求内跨多次 Pick 记住临时刷新失败的账号，后续 Pick 不重复刷新。
+	t.Run("subsequent_pick_skips_prior_refresh_failures", func(t *testing.T) {
+		a1 := acct("a1@x", pro(1, 1))
+		a1.AccessToken = ""
+		a1.AccessExpiry = time.Time{}
+		a2 := acct("a2@x", pro(1, 1))
+		a3 := acct("a3@x", pro(1, 1))
+		e := newEnv(t, []model.Account{a1, a2, a3}, "current.gemini", "a1@x")
+		e.api.set(func(f *fakeAPI) {
+			f.refreshErr["a1@x"] = errors.New("temporary timeout")
+		})
+		ctx := model.WithPickBudget(context.Background(), 3, "", "")
+
+		l1, err := e.p.Pick(ctx, "", nil)
+		if err != nil {
+			t.Fatalf("第一次 Pick 失败: %v", err)
+		}
+		if l1.Email == "a1@x" {
+			t.Fatal("刷新失败的 a1@x 不应被选中")
+		}
+		eq(t, "第一次 Pick 尝试刷新 a1@x 一次", e.api.refreshCount("a1@x"), 1)
+
+		l2, err := e.p.Pick(ctx, "", []string{l1.Email})
+		if err != nil {
+			t.Fatalf("第二次 Pick 失败: %v", err)
+		}
+		if l2.Email == l1.Email || l2.Email == "a1@x" {
+			t.Fatalf("第二次 Pick 选中了错误账号: %s", l2.Email)
+		}
+		eq(t, "第二次 Pick 不得重复刷新已失败的 a1@x", e.api.refreshCount("a1@x"), 1)
+	})
+
+	// 3. 永久错误 invalid_grant 不消耗临时刷新预算，不影响后续健康号或 ErrNoAccount 返回。
+	t.Run("invalid_grant_does_not_exhaust_temp_budget", func(t *testing.T) {
+		var accounts []model.Account
+		for i := range 3 {
+			a := acct(fmt.Sprintf("g%d@x", i+1), pro(1, 1))
+			a.AccessToken = ""
+			a.AccessExpiry = time.Time{}
+			accounts = append(accounts, a)
+		}
+		healthy := acct("z@x", pro(1, 1))
+		healthy.AccessToken = ""
+		healthy.AccessExpiry = time.Time{}
+		accounts = append(accounts, healthy)
+
+		e := newEnv(t, accounts)
+		e.api.set(func(f *fakeAPI) {
+			for i := range 3 {
+				f.refreshErr[fmt.Sprintf("g%d@x", i+1)] = &model.APIError{Op: "token", Status: 400, Reason: "invalid_grant"}
+			}
+		})
+		ctx := model.WithPickBudget(context.Background(), 3, "", "")
+		l, err := e.p.Pick(ctx, "", nil)
+		if err != nil || l.Email != "z@x" {
+			t.Fatalf("3 个 invalid_grant 后应仍能选中健康号 z@x，实际 l=%+v err=%v", l, err)
+		}
+		// 排除 z@x 后仅剩已失效账号，应返回 model.ErrNoAccount（而非原始 invalid_grant）
+		if _, err := e.p.Pick(ctx, "", []string{"z@x"}); !errors.Is(err, model.ErrNoAccount) {
+			t.Fatalf("无剩余健康号时应返回 ErrNoAccount，实际 err=%v", err)
+		}
+	})
+
+	// 4. 临时刷新预算耗尽后，仍允许选用已有有效缓存令牌的账号，且复用耗尽预算和 401 强制刷新不超限。
+	t.Run("exhausted_budget_allows_cached_token_and_bounds_forced_refresh", func(t *testing.T) {
+		var accounts []model.Account
+		for i := range 4 {
+			a := acct(fmt.Sprintf("e%d@x", i+1), pro(1, 1))
+			a.AccessToken = ""
+			a.AccessExpiry = time.Time{}
+			accounts = append(accounts, a)
+		}
+		cached := acct("z-cached@x", pro(1, 1)) // 已有未过期缓存 access token
+		accounts = append(accounts, cached)
+
+		e := newEnv(t, accounts)
+		e.api.set(func(f *fakeAPI) {
+			for i := range 4 {
+				f.refreshErr[fmt.Sprintf("e%d@x", i+1)] = errors.New("temporary timeout")
+			}
+			f.refreshErr["z-cached@x"] = errors.New("forced refresh timeout")
+		})
+		ctx := model.WithPickBudget(context.Background(), 3, "", "")
+		l, err := e.p.Pick(ctx, "", nil)
+		if err != nil || l.Email != "z-cached@x" {
+			t.Fatalf("3 次临时刷新失败耗尽预算后应仍选中缓存令牌号 z-cached@x，实际 l=%+v err=%v", l, err)
+		}
+		totalExpiredRefreshes := 0
+		for i := range 4 {
+			totalExpiredRefreshes += e.api.refreshCount(fmt.Sprintf("e%d@x", i+1))
+		}
+		eq(t, "过期账号临时刷新严格不超过预算 3 次", totalExpiredRefreshes, 3)
+
+		// 复用已耗尽预算的 ctx 做 401 强制刷新和再次 Pick，都不得再发上游刷新请求
+		if _, err := e.p.Token(ctx, "z-cached@x", true); !errors.Is(err, model.ErrRefreshBudgetExhausted) {
+			t.Fatalf("耗尽预算后强制 401 刷新应直接返回 ErrRefreshBudgetExhausted，实际 err=%v", err)
+		}
+		eq(t, "耗尽预算后不再触发 z-cached@x 刷新", e.api.refreshCount("z-cached@x"), 0)
+
+		if _, err := e.p.Pick(ctx, "", []string{"z-cached@x"}); !errors.Is(err, model.ErrNoAccount) {
+			t.Fatalf("耗尽预算且无剩余缓存令牌号时应返 ErrNoAccount，实际 err=%v", err)
+		}
+		totalAfter := 0
+		for i := range 4 {
+			totalAfter += e.api.refreshCount(fmt.Sprintf("e%d@x", i+1))
+		}
+		eq(t, "复用已耗尽预算不得额外刷新", totalAfter, 3)
+	})
+
+	// 5. PickBudget 游标提示应顺延扫描更大邮箱并回绕，prefer 提示优先选中已确认可用号。
+	t.Run("cursor_and_prefer_hints", func(t *testing.T) {
+		e := newEnv(t, []model.Account{
+			acct("a@x", pro(1, 1)),
+			acct("b@x", pro(1, 1)),
+			acct("c@x", pro(1, 1)),
+		}, "current.gemini", "a@x")
+
+		l, err := e.p.Pick(model.WithPickBudget(context.Background(), 3, "b@x", ""), "", nil)
+		if err != nil || l.Email != "c@x" {
+			t.Fatalf("cursor=b@x 应选 c@x，实际 l=%+v err=%v", l, err)
+		}
+		l, err = e.p.Pick(model.WithPickBudget(context.Background(), 3, "c@x", ""), "", nil)
+		if err != nil || l.Email != "a@x" {
+			t.Fatalf("cursor=c@x 应回绕选 a@x，实际 l=%+v err=%v", l, err)
+		}
+		l, err = e.p.Pick(model.WithPickBudget(context.Background(), 3, "a@x", "b@x"), "", nil)
+		if err != nil || l.Email != "b@x" {
+			t.Fatalf("prefer=b@x 应优先选 b@x，实际 l=%+v err=%v", l, err)
+		}
+	})
+
+	// 6. flight 领航者自己的 ctx 超时时也应立即返回，不被后台刷新 30s/2m 卡住。
+	t.Run("flight_leader_respects_own_ctx_deadline", func(t *testing.T) {
+		gate := make(chan struct{})
+		var gateOnce sync.Once
+		unlockGate := func() { gateOnce.Do(func() { close(gate) }) }
+		a := acct("slow@x", pro(1, 1))
+		a.AccessToken = ""
+		a.AccessExpiry = time.Time{}
+		e := newEnv(t, []model.Account{a})
+		// LIFO cleanup：注册在 newEnv 之后，确保先放行 gate 再执行 Pool.shutdown。
+		t.Cleanup(unlockGate)
+		e.api.set(func(f *fakeAPI) { f.refreshGate = gate })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		ctx = model.WithPickBudget(ctx, 3, "", "")
+
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			_, err := e.p.Token(ctx, "slow@x", true)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("leader 超时应返回 DeadlineExceeded，实际 err=%v", err)
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("leader 等待时间过长：%v", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			unlockGate()
+			t.Fatal("leader 未在 ctx 超时后及时返回（被后台刷新阻塞）")
+		}
+	})
 }

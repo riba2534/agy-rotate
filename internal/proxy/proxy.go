@@ -30,14 +30,23 @@ type Config struct {
 	CA          *certs.CA                                                         // 为 nil 时不做 MITM，CONNECT 一律走隧道
 	Log         *slog.Logger                                                      // 默认 slog.Default()
 	MaxTries    int                                                               // 默认 12
+	RiskyCompat bool                                                              // 默认 false；显式开启有风险兼容模式，见 docs/configuration.md
+	Now         func() time.Time                                                  // 测试注入时钟，默认 time.Now
 	UpstreamURL func(host string) string                                          // 默认 "https://"+host；测试指向 httptest
 	Transport   http.RoundTripper                                                 // 默认：不走环境代理、HTTP/2、ResponseHeaderTimeout 10m
 	Dial        func(ctx context.Context, network, addr string) (net.Conn, error) // 默认 Transport 和 CONNECT 隧道用，默认 net.Dialer
 }
 
 type proxy struct {
-	cfg Config
-	log *slog.Logger
+	cfg                    Config
+	log                    *slog.Logger
+	ineligibleMu           sync.Mutex
+	ineligibleUntil        map[string]time.Time // RiskyCompat 下 loadCodeAssist 跳过已知地区受限号的短期缓存
+	discoveryCooldownUntil time.Time            // 缓存饱和驱逐时暂停多跳探测，避免持续放大请求
+	discoveryCursor        string               // 缓存饱和后按邮箱顺序推进的单步轮转游标
+	preferredClean         string               // 有活跃受限号期间最近确认通过 loadCodeAssist 的可用账号
+	preferredCleanUntil    time.Time            // preferredClean 的过期时刻，随 TTL 过期恢复重探
+	discoveryDone          chan struct{}        // 非 nil 表示有一次并发发现正在进行
 }
 
 // New 返回代理的 http.Handler。
@@ -47,6 +56,9 @@ func New(cfg Config) http.Handler {
 	}
 	if cfg.MaxTries <= 0 {
 		cfg.MaxTries = 12
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	if cfg.UpstreamURL == nil {
 		cfg.UpstreamURL = func(host string) string { return "https://" + host }

@@ -97,3 +97,21 @@ func TestSetupKeepsUpstreamProxy(t *testing.T) {
 		t.Error("compose.yaml 里出现了代理密码")
 	}
 }
+
+func TestSetupKeepsRiskyCompat(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{
+		"AGY_ROTATE_CLIENT_ID":     "id",
+		"AGY_ROTATE_CLIENT_SECRET": "s",
+		"AGY_ROTATE_RISKY_COMPAT":  "true",
+	}
+	if err := writeEnvFile(filepath.Join(dir, ".env"), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdSetup(t.Context(), []string{"--dir", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readEnvFile(filepath.Join(dir, ".env"))["AGY_ROTATE_RISKY_COMPAT"]; got != "true" {
+		t.Errorf(".env 里是 %q，期望 true", got)
+	}
+}

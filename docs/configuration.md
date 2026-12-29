@@ -17,6 +17,7 @@
 | `AGY_ROTATE_SESSION_IDLE` | `30m` | 会话租约空闲时间 |
 | `AGY_ROTATE_ALLOWED_TARGETS` | `daily-cloudcode-pa.googleapis.com` | 允许转发的主机列表 |
 | `AGY_ROTATE_UPSTREAM_PROXY` | `http://host.docker.internal:7890` | 上游代理，默认直连，见[上游代理](#上游代理) |
+| `AGY_ROTATE_RISKY_COMPAT` | `true` | 有风险兼容模式，默认 `false`，见[有风险兼容模式](#有风险兼容模式) |
 
 ## 客户端变量
 
@@ -43,6 +44,22 @@ AGY_ROTATE_UPSTREAM_PROXY=http://host.docker.internal:7890
 - 重新运行 `agy-rotate setup` 会保留这一行。`setup` 自己探测 OAuth client 时仍然直连。
 
 远程客户端连接中心也可以经代理：`client install --upstream-proxy http://127.0.0.1:7890`。地址保存在客户端配置里，重新安装时要再传一次，中心地址必须是 HTTPS。它只影响到中心的连接。
+
+## 有风险兼容模式
+
+默认情况下，`agy-rotate` 不绕过 Google 的账号资格或地区检查。部分账号即使经合规出口访问，也可能因账号自身归属地标记在 `loadCodeAssist` 返回 `UNSUPPORTED_LOCATION` / `GEO_RESTRICTED`，导致未修改的 `agy` 客户端在启动检查阶段直接退出，而推理接口仍可正常使用。
+
+如果账号池中同时存在能通过资格检查的已有凭据，且愿意自行承担账号与合规风险，可在部署目录的 `.env` 里显式开启有风险兼容模式并重建容器：
+
+```bash
+AGY_ROTATE_RISKY_COMPAT=true
+```
+
+- 默认关闭；开启后启动日志会输出明确的风险警告，重新运行 `agy-rotate setup` 会保留该配置。
+- 仅作用于 `loadCodeAssist` 的 HTTP 200 响应，不修改响应内容，也不改动本地 `agy` 二进制。
+- 仅在 `ineligibleTiers` 全部为无 `validationUrl` 的 `UNSUPPORTED_LOCATION` / `GEO_RESTRICTED` 且 `allowedTiers` 不含 `free-tier` 时复用池内其他可用凭据；人工验证（`VALIDATION_REQUIRED`）、封禁（`TOS_VIOLATION`）等错误始终原样透传。
+- 单次发现最多换号探测 3 次，并将已确认地区受限的账号在内存中缓存 15 分钟跳过，避免因 `agy` 频繁调用 `loadCodeAssist` 放大对 Google 的请求；推理请求仍正常参与轮转。
+- 池内没有其他可用凭据时，原样返回上游响应，不伪造 503。
 
 ## 可选的终端 endpoint
 
